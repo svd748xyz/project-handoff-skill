@@ -28,14 +28,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check release package
-        run: python tools/check_release.py
+        run: python -B tools/check_release.py
       - name: Smoke-test an isolated skill installation
-        run: python tools/smoke_install.py
+        run: python -B tools/smoke_install.py
       - name: Test multi-agent installer
-        run: python tools/test_installer.py
-      - name: Run validator and safe-save regressions
+        run: python -B tools/test_installer.py
+      - name: Run full v4 regression suite
         run: python -B tools/test_regressions.py
       - name: Compile scripts
-        run: python -m py_compile skills/project-handoff/scripts/validate_handoff.py skills/project-handoff/scripts/manage_handoff.py
-      - name: Run validator self-tests
-        run: python skills/project-handoff/scripts/validate_handoff.py --self-test
+        run: python -B -m py_compile skills/project-handoff/scripts/worktree_tracker.py skills/project-handoff/scripts/handoff_schema.py skills/project-handoff/scripts/transcript_harvester.py skills/project-handoff/scripts/manage_handoff.py skills/project-handoff/scripts/test_handoff.py
+      - name: Run skill unit tests
+        run: python -B -m unittest discover -s skills/project-handoff/scripts -p "test_*.py" -v

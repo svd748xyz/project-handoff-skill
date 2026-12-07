@@ -30,8 +30,13 @@ def _run(command: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="project-handoff-install-") as temporary:
-        installed = Path(temporary) / "skills" / "project-handoff"
-        shutil.copytree(SOURCE, installed)
+        tmp_path = Path(temporary).resolve()
+        installed = tmp_path / "skills" / "project-handoff"
+        shutil.copytree(
+            SOURCE,
+            installed,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
 
         skill_text = (installed / "SKILL.md").read_text(encoding="utf-8")
         linked_paths = {
@@ -48,121 +53,74 @@ def main() -> int:
                 print(f"ERROR: missing linked skill resource: {relative_path}")
             return 1
 
-        validator = installed / "scripts" / "validate_handoff.py"
-        result = _run([sys.executable, "-B", str(validator), "--self-test"], temporary)
-        if result.returncode != 0:
-            print(result.stdout, end="")
-            print(result.stderr, end="", file=sys.stderr)
-            return result.returncode
-
         helper = installed / "scripts" / "manage_handoff.py"
-        result = _run([sys.executable, "-B", str(helper), "--help"], temporary)
+        result = _run([sys.executable, "-B", str(helper), "--help"], str(tmp_path))
         if result.returncode != 0:
             print(result.stderr, end="", file=sys.stderr)
             return result.returncode
 
+        # Create a small isolated project workspace and run harvest -> commit -> validate -> resume -> audit-docs
+        project = tmp_path / "sample-project"
+        project.mkdir()
+        (project / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+        result = _run([sys.executable, "-B", str(helper), "harvest", "--root", str(project)], str(tmp_path))
+        if result.returncode != 0:
+            print(result.stdout, end="")
+            print(result.stderr, end="", file=sys.stderr)
+            return 1
+        pack = json.loads(result.stdout)
+        if pack.get("has_previous_handoff") is not False:
+            print("ERROR: expected has_previous_handoff=false on fresh workspace")
+            return 1
+
+        delta = {
+            "session_scope": "isolated install smoke test",
+            "goal": {"objective": "Verify isolated skill install", "phase": "Smoke test"},
+            "upsert": {
+                "work": [{"id": "W1", "area": "core", "summary": "Created main.py", "files": ["main.py"], "status": "verified"}],
+                "verifications": [
+                    {
+                        "id": "V1",
+                        "claim": "main.py runs cleanly",
+                        "cmd": "python main.py",
+                        "exit_code": 0,
+                        "evidence": "printed ok",
+                        "watched_paths": ["main.py"],
+                    }
+                ],
+            },
+            "next": {
+                "first_action": "Add tests for main.py",
+                "acceptance": "Unit test passes",
+                "preconditions": [{"kind": "file_exists", "target": "main.py", "desc": "entrypoint exists"}],
+                "preread": [{"path": "main.py", "lines": [1, 1], "reason": "Entrypoint"}],
+            },
+        }
+        delta_file = project / ".agent-handoff" / "delta.json"
+        delta_file.parent.mkdir(parents=True, exist_ok=True)
+        delta_file.write_text(json.dumps(delta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        for cmd in (
+            [sys.executable, "-B", str(helper), "commit", "--root", str(project)],
+            [sys.executable, "-B", str(helper), "validate", "--root", str(project), "--strict"],
+            [sys.executable, "-B", str(helper), "resume", "--root", str(project)],
+            [sys.executable, "-B", str(helper), "audit-docs", "--root", str(project)],
+        ):
+            res = _run(cmd, str(tmp_path))
+            if res.returncode != 0:
+                print(res.stdout, end="")
+                print(res.stderr, end="", file=sys.stderr)
+                return res.returncode
+
         result = _run(
-            [
-                sys.executable,
-                "-B",
-                str(helper),
-                "prepare",
-                "--root",
-                temporary,
-                "--session-scope",
-                "isolated install smoke test",
-            ],
-            temporary,
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(installed / "scripts"), "-p", "test_*.py"],
+            str(tmp_path),
         )
-        if result.returncode != 0 or "format-version: 5" not in result.stdout:
+        if result.returncode != 0:
             print(result.stdout, end="")
             print(result.stderr, end="", file=sys.stderr)
-            print("ERROR: prepare did not produce format-5 metadata")
-            return 1
-
-        result = _run([sys.executable, "-B", str(helper), "inspect", "--root", temporary], temporary)
-        if result.returncode != 0 or "previous-handoff: none" not in result.stdout:
-            print(result.stdout, end="")
-            print(result.stderr, end="", file=sys.stderr)
-            print("ERROR: inspect did not run in the isolated installation")
-            return 1
-
-        transcript = Path(temporary) / "session.jsonl"
-        transcript.write_text(
-            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>Reply in Chinese</USER_REQUEST>"})
-            + "\n",
-            encoding="utf-8",
-        )
-        result = _run(
-            [sys.executable, "-B", str(helper), "recall", "--transcript", str(transcript)],
-            temporary,
-        )
-        if result.returncode != 0 or "[1] Reply in Chinese" not in result.stdout:
-            print(result.stdout, end="")
-            print(result.stderr, end="", file=sys.stderr)
-            print("ERROR: recall did not extract user turn in the isolated installation")
-            return 1
-
-        body_only = Path(temporary) / "项目开发交接.md.candidate"
-        body_only.write_text(
-            """# 项目开发交接
-
-> 新会话先读本文件，核对仓库状态，再从“下一步”的第一个动作继续；未验证项不要当作已完成。
-
-<!-- section: goal -->
-## 目标与进度
-- 烟雾测试。
-
-<!-- section: constraints -->
-## 用户偏好与约束
-- 无
-
-<!-- section: work -->
-## 做了什么
-- 无
-
-<!-- section: decisions -->
-## 关键决策与理由
-- 无
-
-<!-- section: verification -->
-## 验证情况
-- 无
-
-<!-- section: pitfalls -->
-## 踩坑与失败路径
-- 无
-
-<!-- section: open -->
-## 未决问题
-- 无
-
-<!-- section: next -->
-## 下一步
-- 第一个动作：运行测试；验收：全部通过。
-- 先读：无
-""",
-            encoding="utf-8",
-        )
-        result = _run(
-            [
-                sys.executable,
-                "-B",
-                str(helper),
-                "save",
-                "--root",
-                temporary,
-                "--session-scope",
-                "isolated save smoke test",
-                "--preview",
-            ],
-            temporary,
-        )
-        if result.returncode != 0 or "PASS:" not in result.stdout:
-            print(result.stdout, end="")
-            print(result.stderr, end="", file=sys.stderr)
-            print("ERROR: save --session-scope --preview failed in isolated installation")
-            return 1
+            return result.returncode
 
     print("PASS: isolated skill installation")
     return 0

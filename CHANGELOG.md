@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.0.0 — 2026-12-07
+
+Breaking architectural redesign: replaces human-prose Markdown handoffs and regex validation with **machine-native typed JSON state**, deterministic ground-truth harvesting, hard code-enforced anti-hallucination/integrity gates, and autonomous AI project-doc maintenance.
+
+- **Machine-native storage (`.agent-handoff/`):**
+  - Replaces root `项目开发交接.md` with `.agent-handoff/handoff.json` (schema **6**, hard cap `9.5 KB`), `.agent-handoff/project-doc.json` (schema **1**, hard cap `7.5 KB`), and script-private `worktree.snapshot.json` / `evidence.cache.json`.
+  - Legacy `项目开发交接.md` files from 3.x are automatically detected and parsed on `harvest` and `resume` for smooth migration.
+- **ID-keyed incremental delta workflow (`commit`):** instead of rewriting a full handoff document every checkpoint, agents write a minimal `.agent-handoff/delta.json` (`upsert` / `resolve`); active constraints, decisions, pitfalls, open questions, and unverified work carry over automatically with script-managed `carry_count`, while completed verified work rolls off.
+- **Dirty-worktree fingerprinting (`worktree_tracker.py`):** pure read-only SHA-256 / fast64 fingerprinting computes exact per-session file deltas (`+added`, `~modified`, `-deleted`) and detects post-handoff external modifications even when `HEAD` does not move and the tree stays `dirty`.
+- **Multi-harness transcript harvester (`transcript_harvester.py`):** deterministically extracts user directives, real commands and exit codes (including Antigravity background-task `SYSTEM_MESSAGE` completion pairing, Claude Code `tool_use`/`tool_result`, and Codex `function_call`/`function_call_output`), failure-to-fix pitfall traces, and post-check edits.
+- **Hard anti-hallucination, staleness, and referential integrity gates (`handoff_schema.py`):**
+  - Blocks `verified` claims contradicted by or absent from harvested transcripts, non-zero exit codes, vague evidence, secrets, placeholders, ephemeral live-process claims, path traversal, missing files, out-of-bounds line ranges, and `> 5` preread entries.
+  - Auto-binds `watched_hashes` so any file edit after a passing check automatically flips `freshness` to `stale`.
+  - Detects constraints duplicating root `AGENTS.md` / `CLAUDE.md`.
+- **Single-command AI cold-start boot packet (`resume`):** outputs live branch/`HEAD`/dirty-worktree drift with `dirty_diff_preview`, live verification freshness, `preread` slice integrity + bounded inline slices, safe shell-free precondition probes (`file_exists`, `path_absent`, `text_contains`, `file_mtime_tail`, `process_absent`, `env_set`, `git_clean_path`, `manual`), and `project-doc.json` summary in one call.
+- **Autonomous AI project documentation & rule graduation (`project-doc.json` + `audit-docs`):** auto-syncs verified commands, repo-scoped decisions, and graduated code-enforced invariants; flags broken module paths, broken enforcers, obsolete decisions, and recurring pitfalls/constraints ready to graduate into linters or tests (`--prune-dead` self-healing).
+- **Prompt shrunk by 68%:** `SKILL.md` trimmed from 20.9 KB (including `references/`) to 6.7 KB; removed `validate_handoff.py` and `references/{consumer-contract,evidence-patterns}.md` in favor of executable schema enforcement and automated tests (`scripts/test_handoff.py`).
+
+Validation before publication: 14 cross-platform regression/unit tests (`tools/test_regressions.py`), 12 skill unit tests, isolated installation smoke test (`tools/smoke_install.py`), multi-agent installer tests (`tools/test_installer.py`), release package check (`tools/check_release.py`), plus a controlled 6-trap deterministic gate battery (v4.0: 6/6 vs v3.2: 0/6) and 3×2 independent cold-resume agent ablation (median turns 8 -> 4, tool calls 12 -> 4, latency 55.0 s -> 27.0 s, total context tokens -55.7%).
+
 ## 3.2.0 — 2026-11-27
 
 This release optimizes the skill for rapid, low-noise handoffs after heavily compacted sessions without polluting the fresh session's context.
@@ -21,7 +41,7 @@ Validation before publication: 63 regression tests (`tools/test_regressions.py`)
 ## 3.1.1 — 2026-11-09
 
 - **Fix:** the status-label check only matched a fixed list of old labels, so a real handoff using `[已提交]`, `[已决定]`, or `[注意]` passed validation. Any bracketed CJK label other than `[已验证]`, `[已实现][未验证]`, and `[待确认]` is now rejected; Markdown links such as `[文档](x.md)`, checkboxes, and ASCII brackets are unaffected. Handoff format stays **5**.
-- **SKILL.md rules:** each fact is written once in the section that owns it (commit hashes and "not committed" notes belong in `做了什么`); `未决问题` holds only unresolved items — decided ones go to `关键决策与理由`; stale carry-over is dropped silently instead of annotated; inherited items must carry `（承接上次）`; `session-scope` describes the work, not the handoff.
+- **SKILL.md rules:** each fact is written once in the section that owns it (commit hashes and "not committed" notes belong in `做了什么`); `未决问题` holds only unresolved items — decided ones go to `关键决策与理由`; stale carry-over is dropped silently instead of annotated; inherited items must be marked `（承接上次）`; `session-scope` describes the work, not the handoff.
 - **`第一个动作`:** when progress is blocked on a user decision, the first action is the specific question to ask, with its options; re-checking the repo is Resume's job, not a first action.
 
 Validation before publication: 46 regression tests, the isolated installation smoke test, installer tests, release checks, and 14 validator self-test scenarios, run locally on Windows.
@@ -40,7 +60,7 @@ This release targets the case the skill exists for: a session that has been comp
 - **Fix:** secret detection missed prefixed environment variables such as `OPENAI_API_KEY=...` and `GITHUB_TOKEN=...`; it now also detects `sk-`, `ghp_`, `github_pat_`, `xox?-`, and `AIza` tokens, and accepts references such as `$VAR`, `%VAR%`, and `<redacted>`.
 - **Fix:** template placeholders that begin with a keyword (for example `<the single first action>`) or are not in the keyword list went undetected; a whole-line placeholder rule now backs up the keyword list, and a test checks every placeholder in the `SKILL.md` template.
 - **Fix:** the first save failed on file systems without hard links; it now falls back to exclusive creation.
-- **Fix:** scripts switch their output to UTF-8 themselves; `-X utf8` is no longer required.
+- Scripts switch their output to UTF-8 themselves; `-X utf8` is no longer required.
 - Size budget: target 3,000–6,000 characters; warn above 8,000, reject above 16,000.
 - The description now names trigger phrases (`写交接`, `开新会话`, `上下文快满了`, `handoff`, …) and the resume case.
 - Format-4 handoffs are still read by `inspect` and carried over by the next write.

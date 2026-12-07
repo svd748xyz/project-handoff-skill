@@ -1,603 +1,1060 @@
 #!/usr/bin/env python3
-"""Inspect session state, recover user turns, print metadata, and save handoffs safely."""
+"""project-handoff v4 CLI: deterministic harvest, typed delta commit, cold boot resume & doc hygiene."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-import validate_handoff as validator
-
-
-TARGET_NAME = validator.TARGET_NAME
-CANDIDATE_SUFFIX = ".candidate"
-NO_GIT = validator.NO_GIT
-HANDOFF_EXCLUDES = (
-    f":(exclude){TARGET_NAME}",
-    f":(exclude){TARGET_NAME}{CANDIDATE_SUFFIX}",
-)
-MAX_LOG_LINES = 30
-MAX_STATUS_LINES = 40
-USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
-SKIP_USER_TURN_PREFIXES = (
-    "<SYSTEM_MESSAGE>",
-    "<environment_context>",
-    "<permissions",
-    "<INSTRUCTIONS>",
-    "# AGENTS.md instructions",
-    "<turn_aborted>",
-)
+import handoff_schema as schema
+import transcript_harvester as harvester
+import worktree_tracker as wt
 
 
-def _resolve_root(root: Path) -> Path:
-    root = root.expanduser().resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError("project root must be an existing directory")
-    return root
-
-
-def _handoff_path(root: Path, suffix: str = "") -> Path:
-    path = root / (TARGET_NAME + suffix)
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError(
-            f"handoff paths must be regular files, not links or directories: {path}"
-        )
-    return path
-
-
-def _digest(path: Path) -> str:
-    try:
-        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-    except FileNotFoundError:
-        return "missing"
-
-
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-
-
-def _status_lines(root: Path) -> list[str]:
-    """Return `git status --short` scoped to root, minus handoff files."""
-    status = _git(root, "status", "--porcelain", "--", ".", *HANDOFF_EXCLUDES)
-    if status.returncode != 0:
-        raise ValueError("git status failed: " + status.stderr.strip())
-    return [line for line in status.stdout.splitlines() if line.strip()]
-
-
-def _git_info(root: Path) -> tuple[str, str, str, str]:
-    """Return (revision, working_tree_state, branch, scope_path) for root."""
-    try:
-        inside = _git(root, "rev-parse", "--is-inside-work-tree")
-    except FileNotFoundError:
-        return NO_GIT, NO_GIT, NO_GIT, ""
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
-        return NO_GIT, NO_GIT, NO_GIT, ""
-
-    state = "dirty" if _status_lines(root) else "clean"
-    prefix_proc = _git(root, "rev-parse", "--show-prefix")
-    scope_path = (
-        prefix_proc.stdout.strip().replace("\\", "/").strip("/")
-        if prefix_proc.returncode == 0
-        else ""
-    )
-    sym = _git(root, "symbolic-ref", "--short", "HEAD")
-    branch = sym.stdout.strip() if sym.returncode == 0 and sym.stdout.strip() else "detached"
-    head = _git(root, "rev-parse", "HEAD")
-    if head.returncode != 0:
-        return "unborn", state, branch, scope_path
-    return head.stdout.strip(), state, branch, scope_path
-
-
-def _git_metadata(root: Path) -> tuple[str, str]:
-    revision, state, _, _ = _git_info(root)
-    return revision, state
-
-
-def _limit(lines: list[str], maximum: int) -> list[str]:
-    if len(lines) <= maximum:
-        return lines
-    return lines[:maximum] + [f"... ({len(lines) - maximum} more)"]
-
-
-def _previous_metadata(target: Path) -> dict[str, str] | None:
-    """Read the existing handoff's metadata leniently, whatever its format version."""
-    try:
-        text = target.read_text(encoding="utf-8")
-    except FileNotFoundError:
+def _load_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
         return None
-    except UnicodeDecodeError:
-        return {"error": "existing handoff is not valid UTF-8"}
-    match = validator.META_BLOCK_RE.search(text)
-    if not match:
-        return {"error": "existing handoff has no project-handoff-meta block"}
-    metadata: dict[str, str] = {}
-    for line in match.group("body").splitlines():
-        key, sep, value = line.partition(":")
-        if sep:
-            metadata[key.strip()] = value.strip()
-    return metadata
-
-
-def inspect(root: Path) -> str:
-    """Report the previous handoff and what changed since; never write project files."""
-    root = _resolve_root(root)
-    target = _handoff_path(root)
-    candidate = _handoff_path(root, CANDIDATE_SUFFIX)
-    out: list[str] = []
-
-    previous = _previous_metadata(target)
-    if previous is None:
-        out.append("previous-handoff: none")
-    elif "error" in previous:
-        out.append(f"previous-handoff: unreadable ({previous['error']})")
-    else:
-        out.append(f"previous-handoff: {target}")
-        for key in validator.REQUIRED_METADATA:
-            out.append(f"previous-{key}: {previous.get(key, 'missing')}")
-        for key in validator.OPTIONAL_METADATA:
-            if key in previous:
-                out.append(f"previous-{key}: {previous[key]}")
-    if candidate.exists():
-        out.append(
-            "WARNING: a leftover candidate exists from an earlier save; "
-            "overwrite it or delete it after review"
-        )
-
-    revision, state, branch, scope_path = _git_info(root)
-    out.append(f"current-revision: {revision}")
-    out.append(f"current-working-tree-state: {state} (handoff files excluded)")
-    if revision == NO_GIT:
-        return "\n".join(out)
-
-    out.append(f"current-branch: {branch}")
-    if scope_path:
-        out.append(f"current-scope-path: {scope_path}")
-
-    prev_branch = (previous or {}).get("branch", "")
-    if prev_branch and prev_branch != NO_GIT and prev_branch != branch:
-        out.append(
-            f"WARNING: branch changed since previous handoff ({prev_branch} -> {branch})"
-        )
-    prev_scope = (previous or {}).get("scope-path", "")
-    if previous and "error" not in previous and prev_scope != scope_path:
-        if prev_scope or scope_path:
-            out.append(
-                f"WARNING: scope-path changed since previous handoff "
-                f"({prev_scope or '<repo-root>'} -> {scope_path or '<repo-root>'})"
-            )
-
-    base = (previous or {}).get("source-revision", "")
-    usable = (
-        base not in {"", NO_GIT, "unborn"}
-        and revision != "unborn"
-        and _git(root, "cat-file", "-e", f"{base}^{{commit}}").returncode == 0
-    )
-    if base and base not in {NO_GIT, "unborn"} and not usable:
-        out.append(
-            "baseline: previous source-revision is not in this repository "
-            "(rebased, reset, or another clone); compare manually"
-        )
-    if usable:
-        out.append(f"baseline: {base}")
-        if _git(root, "merge-base", "--is-ancestor", base, "HEAD").returncode != 0:
-            out.append("WARNING: HEAD does not descend from the baseline (history rewritten)")
-        scoped_log = _git(root, "log", "--oneline", f"{base}..HEAD", "--", ".").stdout.splitlines()
-        out.append(f"commits-since-baseline: {len(scoped_log)}")
-        if scope_path:
-            all_log = _git(root, "log", "--oneline", f"{base}..HEAD").stdout.splitlines()
-            if len(all_log) != len(scoped_log):
-                out.append(
-                    f"repo-commits-since-baseline: {len(all_log)} "
-                    f"({len(scoped_log)} touching {scope_path})"
-                )
-        out.extend("  " + line for line in _limit(scoped_log, MAX_LOG_LINES))
-        stat = _git(root, "diff", "--stat", base, "--", ".", *HANDOFF_EXCLUDES)
-        stat_lines = stat.stdout.splitlines()
-        out.append("tracked-changes-since-baseline:" + ("" if stat_lines else " none"))
-        out.extend("  " + line for line in _limit(stat_lines, MAX_STATUS_LINES))
-    elif revision != "unborn":
-        log = _git(root, "log", "--oneline", "-10", "--", ".").stdout.splitlines()
-        out.append("baseline: none; recent commits:")
-        out.extend("  " + line for line in log)
-
-    status = _status_lines(root)
-    out.append("uncommitted:" + ("" if status else " none"))
-    out.extend("  " + line for line in _limit(status, MAX_STATUS_LINES))
-    return "\n".join(out)
-
-
-def prepare(root: Path, session_scope: str) -> str:
-    """Print a complete metadata block; never write project files."""
-    root = _resolve_root(root)
-    scope = session_scope.strip()
-    if not scope:
-        raise ValueError("session-scope must not be empty")
-    if len(scope) > 300:
-        raise ValueError("session-scope must be 300 characters or fewer")
-    if any(character in scope for character in "\r\n"):
-        raise ValueError("session-scope must be a single line")
-    if "<!--" in scope or "-->" in scope:
-        raise ValueError("session-scope must not contain HTML comment markers")
-
-    revision, state, branch, scope_path = _git_info(root)
-    metadata: list[tuple[str, str]] = [
-        ("format-version", validator.FORMAT_VERSION),
-        ("updated-at", datetime.now().astimezone().isoformat(timespec="seconds")),
-        ("session-scope", scope),
-        ("source-revision", revision),
-        ("working-tree-state", state),
-    ]
-    if revision != NO_GIT:
-        metadata.append(("branch", branch))
-        if scope_path:
-            metadata.append(("scope-path", scope_path))
-
-    block = "<!-- project-handoff-meta\n" + "\n".join(
-        f"{key}: {value}" for key, value in metadata
-    ) + "\n-->"
-    report = validator.validate_metadata_block(block)
-    if report.errors:
-        raise ValueError("generated metadata is invalid: " + "; ".join(report.errors))
-    return block
-
-
-def _compose_with_metadata(body_text: str, metadata_block: str) -> str:
-    """Replace an existing metadata block or prepend a freshly generated one."""
-    if validator.META_BLOCK_RE.search(body_text):
-        return validator.META_BLOCK_RE.sub(lambda _: metadata_block, body_text, count=1)
-    return metadata_block + "\n" + body_text.lstrip("\r\n")
-
-
-def _create_exclusively(target: Path, source: Path, data: bytes) -> None:
-    """Create the target without ever replacing a file another writer created."""
     try:
-        os.link(source, target)
-    except FileExistsError:
-        raise
-    except OSError:
-        # Some file systems (FAT, exFAT, certain network shares) lack hard links.
-        with open(target, "xb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    source.unlink()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
-def save(
-    root: Path,
-    *,
-    preview: bool = False,
-    strict: bool = False,
-    session_scope: str | None = None,
-) -> int:
-    root = _resolve_root(root)
-    target = _handoff_path(root)
-    candidate = _handoff_path(root, CANDIDATE_SUFFIX)
-    if not candidate.is_file():
-        raise ValueError(f"candidate not found: {candidate}")
-
-    data = candidate.read_bytes()
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = schema.serialize_compact(data).encode("utf-8")
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("candidate is not valid UTF-8") from exc
-
-    target_before = _digest(target)
-    if session_scope is not None:
-        fresh_block = prepare(root, session_scope)
-        composed_text = _compose_with_metadata(text, fresh_block)
-        payload = composed_text.encode("utf-8")
-    else:
-        composed_text = text
-        payload = data
-
-    report = validator.validate_text(composed_text)
-    if preview:
-        return validator._print_report(candidate, report, strict=strict)
-    if report.exit_code(strict=strict):
-        validator._print_report(candidate, report, strict=strict)
-        return 1
-
-    if _digest(target) != target_before:
-        raise ValueError("handoff changed while saving; re-read it and retry")
-    if candidate.read_bytes() != data:
-        raise ValueError("candidate changed while saving; retry from the current file")
-
-    if session_scope is None:
-        if target_before == "missing":
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
             try:
-                _create_exclusively(target, candidate, payload)
-            except FileExistsError as exc:
-                raise ValueError(
-                    "handoff was created by another writer; re-read it and retry"
-                ) from exc
-        else:
-            os.replace(candidate, target)
-    else:
-        staging = root / f".{TARGET_NAME}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
-        try:
-            with open(staging, "xb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if target_before == "missing":
-                try:
-                    _create_exclusively(target, staging, payload)
-                except FileExistsError as exc:
-                    raise ValueError(
-                        "handoff was created by another writer; re-read it and retry"
-                    ) from exc
-            else:
-                os.replace(staging, target)
-        finally:
-            if staging.exists():
-                staging.unlink()
-        candidate.unlink()
+                tmp.unlink()
+            except OSError:
+                pass
+    if path.read_bytes() != payload:
+        raise RuntimeError(f"read-back mismatch after atomic write: {path}")
 
-    saved = target.read_bytes()
-    if saved != payload:
-        raise RuntimeError(
-            "saved file differs from the validated candidate; inspect the target"
-        )
-    check = validator.validate_text(saved.decode("utf-8"))
-    if check.exit_code(strict=strict):
-        print("SAVED BUT REVALIDATION FAILED; inspect the target")
-        validator._print_report(target, check, strict=strict)
-        return 1
-    for warning in check.warnings:
-        print(f"WARNING: {warning}")
-    print(f"SAVED: {target}")
+
+def _infer_cmd_role(cmd: str) -> str:
+    c = cmd.casefold()
+    if "verify" in c:
+        return "verify"
+    if "lint" in c or "audit" in c:
+        return "lint"
+    if "test" in c or "pytest" in c or "unittest" in c:
+        return "test"
+    if "build" in c:
+        return "build"
+    if "sync" in c:
+        return "sync"
+    if "package" in c or "pack" in c:
+        return "package"
+    return "other"
+
+
+def _cmd_id(cmd: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", harvester.normalize_cmd(cmd))[:36].strip("_")
+    return f"cmd_{slug or 'custom'}"
+
+
+def _build_graduation_queue(handoff: dict[str, Any]) -> list[dict[str, Any]]:
+    queue: list[dict[str, Any]] = []
+    for item in handoff.get("pitfalls") or []:
+        enf = item.get("enforcement", "irreducible")
+        cc = int(item.get("carry_count", 0))
+        if enf in {"lint_candidate", "test_candidate", "type_candidate"} or cc >= 2:
+            queue.append(
+                {
+                    "from_id": item["id"],
+                    "source": "pitfall",
+                    "enforcement": enf,
+                    "carry_count": cc,
+                    "summary": f"{item.get('symptom', '')} -> {item.get('avoid', '')}"[:160],
+                }
+            )
+    for item in handoff.get("constraints") or []:
+        enf = item.get("enforcement", "irreducible")
+        cc = int(item.get("carry_count", 0))
+        if enf in {"lint_candidate", "test_candidate", "type_candidate"} or (
+            cc >= 2 and not item.get("long_running")
+        ):
+            queue.append(
+                {
+                    "from_id": item["id"],
+                    "source": "constraint",
+                    "enforcement": enf,
+                    "carry_count": cc,
+                    "summary": str(item.get("rule", ""))[:160],
+                }
+            )
+    return queue
+
+
+def _merge_id_items(
+    prev_items: list[dict[str, Any]],
+    upserts: list[dict[str, Any]],
+    resolves: list[Any],
+    *,
+    carry_mode: str = "all",
+    section_defaults: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically merge ID-keyed items with automatic carry_count tracking."""
+    resolve_ids: set[str] = set()
+    resolved_records: list[dict[str, Any]] = []
+    for r in resolves:
+        if isinstance(r, str):
+            resolve_ids.add(r)
+            resolved_records.append({"id": r})
+        elif isinstance(r, dict) and r.get("id"):
+            resolve_ids.add(str(r["id"]))
+            resolved_records.append(r)
+
+    upsert_map: dict[str, dict[str, Any]] = {}
+    upsert_order: list[str] = []
+    for u in upserts:
+        if isinstance(u, dict) and u.get("id"):
+            uid = str(u["id"])
+            upsert_map[uid] = dict(u)
+            if uid not in upsert_order:
+                upsert_order.append(uid)
+
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    defaults = section_defaults or {}
+
+    for old in prev_items:
+        if not isinstance(old, dict) or not old.get("id"):
+            continue
+        oid = str(old["id"])
+        if oid in resolve_ids:
+            for rec in resolved_records:
+                if str(rec.get("id")) == oid:
+                    rec.setdefault("original_rule", old.get("rule") or old.get("avoid") or old.get("choice") or "")
+            continue
+        if carry_mode == "unverified_only" and old.get("status") == "verified" and oid not in upsert_map:
+            # Completed verified work from previous sessions rolls off automatically
+            continue
+
+        if oid in upsert_map:
+            new_item = dict(old)
+            new_item.update(upsert_map[oid])
+            new_item["carry_count"] = int(old.get("carry_count", 0)) + 1
+            for dk, dv in defaults.items():
+                new_item.setdefault(dk, dv)
+            merged.append(new_item)
+            seen.add(oid)
+        else:
+            carried = dict(old)
+            carried["carry_count"] = int(old.get("carry_count", 0)) + 1
+            merged.append(carried)
+            seen.add(oid)
+
+    for uid in upsert_order:
+        if uid in seen or uid in resolve_ids:
+            continue
+        fresh = dict(upsert_map[uid])
+        fresh.setdefault("carry_count", 0)
+        for dk, dv in defaults.items():
+            fresh.setdefault(dk, dv)
+        merged.append(fresh)
+        seen.add(uid)
+
+    return merged, resolved_records
+
+
+def _sync_project_doc(
+    root: Path,
+    prev_doc: dict[str, Any] | None,
+    handoff: dict[str, Any],
+    doc_delta: dict[str, Any] | None,
+    *,
+    resolved_constraints: list[dict[str, Any]],
+    resolved_pitfalls: list[dict[str, Any]],
+    resolved_decisions: list[dict[str, Any]],
+    prune_dead: bool = False,
+) -> dict[str, Any]:
+    """Autonomously keep .agent-handoff/project-doc.json accurate, fresh, and compact."""
+    base = dict(prev_doc) if isinstance(prev_doc, dict) else {}
+    root_rules, _ = schema.load_root_rule_lines(root)
+    dd = doc_delta if isinstance(doc_delta, dict) else {}
+
+    # 1. Commands (auto-synced from verified checks + explicit delta)
+    cmd_map: dict[str, dict[str, Any]] = {}
+    for c in base.get("commands") or []:
+        if isinstance(c, dict) and c.get("cmd"):
+            cmd_map[harvester.normalize_cmd(str(c["cmd"]))] = dict(c)
+
+    for v in handoff.get("verifications") or []:
+        if v.get("status") == "verified" and v.get("cmd") and v.get("exit_code") == 0:
+            norm = harvester.normalize_cmd(str(v["cmd"]))
+            existing = cmd_map.get(norm, {})
+            cmd_map[norm] = {
+                "id": existing.get("id") or _cmd_id(str(v["cmd"])),
+                "role": existing.get("role") or _infer_cmd_role(str(v["cmd"])),
+                "cmd": str(v["cmd"]),
+                "last_exit_code": 0,
+                "last_verified_at": v.get("checked_at") or schema.now_iso(),
+                "grounding": v.get("grounding", "self_reported"),
+            }
+
+    for c in dd.get("commands") or []:
+        if isinstance(c, dict) and c.get("cmd"):
+            norm = harvester.normalize_cmd(str(c["cmd"]))
+            merged_c = dict(cmd_map.get(norm, {}))
+            merged_c.update(c)
+            merged_c.setdefault("id", _cmd_id(str(c["cmd"])))
+            merged_c.setdefault("role", _infer_cmd_role(str(c["cmd"])))
+            cmd_map[norm] = merged_c
+
+    drop_cmds = set(dd.get("drop_commands") or [])
+    commands = [
+        c for c in cmd_map.values() if c.get("id") not in drop_cmds and c.get("cmd") not in drop_cmds
+    ][: schema.MAX_COMMANDS]
+
+    # 2. Modules (explicit delta + live disk validation)
+    mod_map: dict[str, dict[str, Any]] = {}
+    for m in base.get("modules") or []:
+        if isinstance(m, dict) and m.get("path"):
+            mod_map[wt.norm_rel(str(m["path"]))] = dict(m)
+    for m in dd.get("modules") or []:
+        if isinstance(m, dict) and m.get("path"):
+            p = wt.norm_rel(str(m["path"]))
+            mod_map[p] = {"path": p, "role": str(m.get("role", "")).strip(), "status": "valid"}
+    for dp in dd.get("drop_modules") or []:
+        mod_map.pop(wt.norm_rel(str(dp)), None)
+
+    modules: list[dict[str, Any]] = []
+    for p, m in sorted(mod_map.items()):
+        res, err = wt.safe_resolve_child(root, p)
+        exists = (not err) and res is not None and res.exists()
+        if not exists and prune_dead:
+            continue
+        m["status"] = "valid" if exists else "missing"
+        modules.append(m)
+    modules = modules[: schema.MAX_MODULES]
+
+    # 3. Invariants (explicit delta + auto-promoted graduated rules!)
+    inv_map: dict[str, dict[str, Any]] = {}
+    for inv in base.get("invariants") or []:
+        if isinstance(inv, dict) and inv.get("id"):
+            inv_map[str(inv["id"])] = dict(inv)
+    for inv in dd.get("invariants") or []:
+        if isinstance(inv, dict) and inv.get("id"):
+            inv_map[str(inv["id"])] = dict(inv)
+    for drop_id in dd.get("drop_invariants") or []:
+        inv_map.pop(str(drop_id), None)
+
+    for rec in resolved_constraints + resolved_pitfalls:
+        grad = str(rec.get("graduated_to", "")).strip()
+        if grad:
+            iid = f"INV_{rec['id']}"
+            inv_map[iid] = {
+                "id": iid,
+                "rule": str(rec.get("rule") or rec.get("original_rule") or f"Graduated from {rec['id']}"),
+                "enforcement": "code",
+                "enforced_by": grad,
+            }
+
+    invariants: list[dict[str, Any]] = []
+    for inv in inv_map.values():
+        eb = str(inv.get("enforced_by", "")).strip()
+        if eb:
+            bp = eb.split("#", 1)[0].split(":", 1)[0]
+            res, err = wt.safe_resolve_child(root, bp)
+            inv["status"] = "valid" if (not err and res is not None and res.exists()) else "broken_enforcer"
+        else:
+            inv["status"] = "valid"
+        invariants.append(inv)
+
+    # 4. Repo-scoped active decisions (auto-synced from handoff + preserved)
+    dec_map: dict[str, dict[str, Any]] = {}
+    for d in base.get("decisions") or []:
+        if isinstance(d, dict) and d.get("id"):
+            dec_map[str(d["id"])] = dict(d)
+    for d in handoff.get("decisions") or []:
+        if d.get("scope") == "repo":
+            if d.get("status", "active") == "active":
+                dec_map[str(d["id"])] = {
+                    "id": d["id"],
+                    "choice": d["choice"],
+                    "why": d["why"],
+                    "affected_paths": d.get("affected_paths") or [],
+                }
+            else:
+                dec_map.pop(str(d["id"]), None)
+    for rd in resolved_decisions:
+        if rd.get("id"):
+            dec_map.pop(str(rd["id"]), None)
+    for drop_id in dd.get("drop_decisions") or []:
+        dec_map.pop(str(drop_id), None)
+
+    decisions: list[dict[str, Any]] = []
+    for d in dec_map.values():
+        apaths = d.get("affected_paths") or []
+        if apaths:
+            alive = [
+                p
+                for p in apaths
+                if (lambda pair: not pair[1] and pair[0] is not None and pair[0].exists())(
+                    wt.safe_resolve_child(root, str(p))
+                )
+            ]
+            if not alive and prune_dead:
+                continue
+            d["status"] = "valid" if alive else "obsolete_paths_missing"
+        else:
+            d["status"] = "valid"
+        decisions.append(d)
+    decisions = decisions[: schema.MAX_REPO_DECISIONS]
+
+    return {
+        "schema": schema.PROJECT_DOC_SCHEMA_VERSION,
+        "updated_at": schema.now_iso(),
+        "root_rules_files": root_rules,
+        "commands": commands,
+        "modules": modules,
+        "invariants": invariants,
+        "decisions": decisions,
+        "graduation_queue": _build_graduation_queue(handoff),
+    }
+
+
+def cmd_harvest(root: Path, transcript: Path | None) -> int:
+    """Gather deterministic ground truth from workspace, previous state, and optional transcript."""
+    root = wt.resolve_root(root)
+    sdir = wt.state_dir(root)
+    prev_handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    prev_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
+    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
+    legacy = (
+        wt.parse_legacy_markdown(root / wt.LEGACY_HANDOFF_NAME)
+        if prev_handoff is None
+        else None
+    )
+
+    current_wt = wt.capture_worktree(root)
+    prev_meta = (prev_handoff or {}).get("meta") or {}
+    drift = wt.diff_worktree(
+        root,
+        current_wt,
+        prev_snap,
+        prev_head=prev_meta.get("head_sha") or (legacy or {}).get("meta", {}).get("source-revision"),
+        prev_branch=prev_meta.get("branch") or (legacy or {}).get("meta", {}).get("branch"),
+        prev_scope=prev_meta.get("scope_path") if prev_handoff else None,
+    )
+
+    transcript_data: dict[str, Any] = {
+        "transcript_harvested": False,
+        "observed_checks": [],
+        "failure_to_fix_traces": [],
+        "user_directives": [],
+        "edited_files_observed": [],
+    }
+    if transcript is not None:
+        raw_t = harvester.harvest_transcript(transcript, root=root)
+        # Persist full observed_checks into private evidence cache so `commit` can cross-check!
+        cache_payload = {
+            "harvested_at": schema.now_iso(),
+            "transcript_harvested": True,
+            "transcript_name": raw_t["transcript_name"],
+            "observed_checks": raw_t["all_observed_checks_for_cache"],
+            "edited_files_observed": raw_t["edited_files_observed"],
+        }
+        _atomic_write_json(sdir / wt.EVIDENCE_CACHE_FILE, cache_payload)
+        transcript_data = {k: v for k, v in raw_t.items() if k != "all_observed_checks_for_cache"}
+    else:
+        # Refresh cache as non-transcript so stale caches from old sessions don't pollute
+        cache_file = sdir / wt.EVIDENCE_CACHE_FILE
+        if cache_file.exists():
+            try:
+                cache_file.unlink()
+            except OSError:
+                pass
+
+    root_rules, _ = schema.load_root_rule_lines(root)
+    pack: dict[str, Any] = {
+        "project_root": str(root),
+        "root_rules_files": root_rules,
+        "has_previous_handoff": prev_handoff is not None,
+        "previous_handoff": prev_handoff,
+        "previous_project_doc": prev_doc,
+        "legacy_markdown_handoff": legacy,
+        "workspace": {
+            "branch": current_wt["branch"],
+            "head_sha": current_wt["head_sha"],
+            "scope_path": current_wt["scope_path"],
+            "working_tree_state": current_wt["working_tree_state"],
+            "worktree_digest": current_wt["worktree_digest"],
+            "delta_since_previous": drift,
+        },
+        "transcript": transcript_data,
+    }
+    print(json.dumps(pack, ensure_ascii=False, indent=2))
     return 0
 
 
-def _text_from_content(content: object) -> str:
-    """Extract human-written text from string or content-block list, skipping tool results."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                kind = str(item.get("type", "")).lower()
-                if kind in {"tool_result", "tool_use", "function_call", "function_call_output"}:
-                    continue
-                for key in ("text", "input_text", "content", "message"):
-                    val = item.get(key)
-                    if isinstance(val, str) and val.strip():
-                        parts.append(val)
-                        break
-        return "\n".join(parts)
-    if isinstance(content, dict):
-        return _text_from_content(content.get("text") or content.get("content") or "")
-    return ""
-
-
-def _extract_user_turn(record: object) -> str | None:
-    """Extract a single user message from common coding-agent JSONL transcript schemas."""
-    if not isinstance(record, dict):
-        return None
-
-    rec_type = str(record.get("type", ""))
-    raw = ""
-
-    # Antigravity transcript.jsonl
-    if rec_type == "USER_INPUT":
-        raw = _text_from_content(record.get("content"))
-    # Claude Code session JSONL
-    elif rec_type == "user":
-        if record.get("isMeta") or record.get("isCompactSummary"):
-            return None
-        message = record.get("message")
-        raw = _text_from_content(
-            message.get("content") if isinstance(message, dict) else record.get("content")
-        )
-    # Codex rollout JSONL
-    elif rec_type == "event_msg" and isinstance(record.get("payload"), dict):
-        payload = record["payload"]
-        if payload.get("type") == "user_message":
-            raw = _text_from_content(payload.get("message"))
-    elif rec_type == "response_item" and isinstance(record.get("payload"), dict):
-        payload = record["payload"]
-        if payload.get("type") == "message" and payload.get("role") == "user":
-            raw = _text_from_content(payload.get("content"))
-    # Generic chat JSONL
-    elif record.get("role") == "user":
-        raw = _text_from_content(record.get("content"))
-
-    raw = raw.strip()
-    if not raw:
-        return None
-
-    wrapped = USER_REQUEST_RE.search(raw)
-    if wrapped:
-        raw = wrapped.group(1).strip()
-
-    if not raw or any(raw.startswith(prefix) for prefix in SKIP_USER_TURN_PREFIXES):
-        return None
-    return raw
-
-
-def _shorten_turn(text: str, max_per_turn: int) -> str:
-    compact = re.sub(r"\s+", " ", text).strip()
-    compact = validator.redact_secrets(compact)
-    if len(compact) <= max_per_turn:
-        return compact
-    if max_per_turn < 20:
-        return compact[:max_per_turn]
-    head = int(max_per_turn * 0.65)
-    tail = max_per_turn - head - 3
-    return compact[:head].rstrip() + " … " + compact[-tail:].lstrip()
-
-
-def recall(
-    transcript: Path,
+def cmd_commit(
+    root: Path,
+    delta_path: str | None,
     *,
-    max_turns: int = 40,
-    max_per_turn: int = 300,
-    max_chars: int = 4_000,
-) -> str:
-    """Extract only human user messages from a local JSONL transcript, secret-redacted."""
-    path = transcript.expanduser().resolve(strict=True)
-    if not path.is_file():
-        raise ValueError(f"transcript must be an existing file: {path}")
-    if max_turns < 1 or max_per_turn < 20 or max_chars < 200:
-        raise ValueError("recall limits must be positive (max-per-turn >= 20, max-chars >= 200)")
+    preview: bool = False,
+    strict: bool = False,
+    prune_dead: bool = False,
+) -> int:
+    """Apply ID-keyed delta, run hard code gates, sync project-doc.json, and atomically save."""
+    root = wt.resolve_root(root)
+    sdir = wt.state_dir(root)
+    default_delta = sdir / wt.DELTA_FILE
+    used_default_delta = delta_path is None
 
-    turns: list[str] = []
-    malformed = 0
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                record = json.loads(stripped)
-            except json.JSONDecodeError:
-                malformed += 1
-                continue
-            turn = _extract_user_turn(record)
-            if not turn:
-                continue
-            shortened = _shorten_turn(turn, max_per_turn)
-            if turns and turns[-1] == shortened:
-                continue
-            turns.append(shortened)
+    if delta_path == "-":
+        raw_delta_text = sys.stdin.read()
+    else:
+        src = default_delta if delta_path is None else Path(delta_path).expanduser().resolve()
+        if not src.is_file():
+            raise ValueError(f"delta file not found: {src}")
+        raw_delta_text = src.read_text(encoding="utf-8")
 
-    total = len(turns)
-    numbered = [f"[{idx}] {item}" for idx, item in enumerate(turns, start=1)]
-
-    # Keep earliest (founding constraints) + latest (recent pivots) within budget.
-    selected_head: list[str] = []
-    selected_tail: list[str] = []
-    omitted = 0
-
-    if numbered:
-        head_cap = max(1, int(max_turns * 0.4))
-        tail_cap = max(1, max_turns - head_cap)
-        head_budget = int(max_chars * 0.4)
-        tail_budget = max_chars - head_budget
-
-        used_head = 0
-        head_index = 0
-        while head_index < len(numbered) and len(selected_head) < head_cap:
-            line = numbered[head_index]
-            cost = len(line) + 1
-            if selected_head and used_head + cost > head_budget:
-                break
-            selected_head.append(line)
-            used_head += cost
-            head_index += 1
-
-        remaining = numbered[head_index:]
-        used_tail = 0
-        tail_take = 0
-        for line in reversed(remaining):
-            if tail_take >= tail_cap:
-                break
-            cost = len(line) + 1
-            if selected_tail and used_tail + cost > tail_budget:
-                break
-            selected_tail.append(line)
-            used_tail += cost
-            tail_take += 1
-        selected_tail.reverse()
-        omitted = len(remaining) - len(selected_tail)
-
-    out = [
-        f"transcript: {path.name}",
-        f"total-user-turns: {total}",
-        f"shown-user-turns: {len(selected_head) + len(selected_tail)}",
-    ]
-    if malformed:
-        out.append(f"skipped-malformed-lines: {malformed}")
-    out.extend(selected_head)
-    if omitted > 0:
-        out.append(f"... ({omitted} middle user turn(s) omitted) ...")
-    out.extend(selected_tail)
-    return "\n".join(out)
-
-
-def main(argv: list[str] | None = None) -> int:
-    validator.use_utf8_output()
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
-
-    inspect_parser = subparsers.add_parser(
-        "inspect",
-        help="Report the previous handoff, scoped Git changes since it, and drift",
-    )
-    inspect_parser.add_argument("--root", type=Path, default=Path("."))
-
-    prepare_parser = subparsers.add_parser(
-        "prepare",
-        help=f"Print a format-{validator.FORMAT_VERSION} metadata block without writing project files",
-    )
-    prepare_parser.add_argument("--session-scope", required=True)
-    prepare_parser.add_argument("--root", type=Path, default=Path("."))
-
-    save_parser = subparsers.add_parser(
-        "save",
-        help="Validate and atomically save the adjacent candidate",
-    )
-    save_parser.add_argument(
-        "--session-scope",
-        help="Auto-generate and inject a fresh format-5 metadata block at save time",
-    )
-    save_parser.add_argument("--preview", action="store_true")
-    save_parser.add_argument("--strict", action="store_true")
-    save_parser.add_argument("--root", type=Path, default=Path("."))
-
-    recall_parser = subparsers.add_parser(
-        "recall",
-        help="Extract only secret-redacted human user turns from a local JSONL transcript",
-    )
-    recall_parser.add_argument("--transcript", type=Path, required=True)
-    recall_parser.add_argument("--max-turns", type=int, default=40)
-    recall_parser.add_argument("--max-per-turn", type=int, default=300)
-    recall_parser.add_argument("--max-chars", type=int, default=4_000)
-
-    args = parser.parse_args(argv)
     try:
-        if args.mode == "inspect":
-            print(inspect(args.root))
-            return 0
-        if args.mode == "prepare":
-            print(prepare(args.root, args.session_scope))
-            return 0
-        if args.mode == "recall":
+        delta = json.loads(raw_delta_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"delta is not valid JSON: {exc}") from exc
+    if not isinstance(delta, dict):
+        raise ValueError("delta root must be a JSON object")
+
+    prev_handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    prev_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
+    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
+    ev_cache = _load_json(sdir / wt.EVIDENCE_CACHE_FILE)
+
+    current_wt = wt.capture_worktree(root)
+    prev_meta = (prev_handoff or {}).get("meta") or {}
+    drift = wt.diff_worktree(
+        root,
+        current_wt,
+        prev_snap,
+        prev_head=prev_meta.get("head_sha"),
+        prev_branch=prev_meta.get("branch"),
+        prev_scope=prev_meta.get("scope_path") if prev_handoff else None,
+    )
+
+    upsert = delta.get("upsert") if isinstance(delta.get("upsert"), dict) else {}
+    resolve = delta.get("resolve") if isinstance(delta.get("resolve"), dict) else {}
+
+    # Merge each ID-keyed section deterministically
+    constraints, res_constraints = _merge_id_items(
+        (prev_handoff or {}).get("constraints") or [],
+        upsert.get("constraints") or [],
+        resolve.get("constraints") or [],
+        section_defaults={"source": "user", "enforcement": "irreducible"},
+    )
+    decisions, res_decisions = _merge_id_items(
+        (prev_handoff or {}).get("decisions") or [],
+        upsert.get("decisions") or [],
+        resolve.get("decisions") or [],
+        section_defaults={"scope": "task", "status": "active", "affected_paths": []},
+    )
+
+    work_items, _ = _merge_id_items(
+        (prev_handoff or {}).get("work") or [],
+        upsert.get("work") or [],
+        resolve.get("work") or [],
+        carry_mode="unverified_only",
+        section_defaults={"files": []},
+    )
+    pitfalls, res_pitfalls = _merge_id_items(
+        (prev_handoff or {}).get("pitfalls") or [],
+        upsert.get("pitfalls") or [],
+        resolve.get("pitfalls") or [],
+        section_defaults={"scope": "task", "enforcement": "irreducible"},
+    )
+    open_items, _ = _merge_id_items(
+        (prev_handoff or {}).get("open") or [],
+        upsert.get("open") or [],
+        resolve.get("open") or [],
+        section_defaults={"blocks_next": False},
+    )
+
+    # Merge verifications + enrich with transcript grounding & watched_hashes
+    raw_prev_v = (prev_handoff or {}).get("verifications") or []
+    upsert_v = upsert.get("verifications") or []
+    resolve_v = resolve.get("verifications") or []
+    prev_v_ids = {str(x.get("id")) for x in raw_prev_v if isinstance(x, dict) and x.get("id")}
+    upsert_v_ids = {str(x.get("id")) for x in upsert_v if isinstance(x, dict) and x.get("id")}
+    verifications, _ = _merge_id_items(
+        raw_prev_v,
+        upsert_v,
+        resolve_v,
+        section_defaults={"status": "verified"},
+    )
+
+    observed_checks = (ev_cache or {}).get("observed_checks") or []
+    transcript_harvested = bool((ev_cache or {}).get("transcript_harvested"))
+    session_touched_files = sorted(
+        set(drift.get("dirty_added") or [])
+        | set(drift.get("dirty_modified") or [])
+        | set(drift.get("committed_files_since_prev") or [])
+    )[:20]
+
+    for v in verifications:
+        vid = str(v.get("id", ""))
+        is_new_or_updated = vid in upsert_v_ids or vid not in prev_v_ids
+        if is_new_or_updated:
+            v.setdefault("checked_at", schema.now_iso())
+            cmd = str(v.get("cmd", "")).strip()
+            # Grounding against harvested transcript
+            if transcript_harvested and cmd and v.get("grounding") not in {"external_manual", "live_probe"}:
+                matched = harvester.match_command_in_checks(cmd, observed_checks)
+                if matched is not None:
+                    v["transcript_check_id"] = matched["check_id"]
+                    v["transcript_latest_exit_code"] = matched.get("exit_code")
+                    if matched.get("exit_code") == 0:
+                        v["grounding"] = "transcript"
+                        v["exit_code"] = 0
+                        if matched.get("timestamp"):
+                            v["checked_at"] = matched["timestamp"]
+                        if matched.get("edited_after_check"):
+                            after_files = matched.get("files_edited_after") or []
+                            explicit_watched = v.get("watched_paths")
+                            if isinstance(explicit_watched, list) and explicit_watched:
+                                norm_watched = {wt.norm_rel(str(p)) for p in explicit_watched}
+                                overlap = [f for f in after_files if wt.norm_rel(f) in norm_watched]
+                                if overlap:
+                                    v["edited_after_check"] = True
+                                    v["files_edited_after"] = overlap
+                                else:
+                                    v.pop("edited_after_check", None)
+                                    v.pop("files_edited_after", None)
+                            else:
+                                v["edited_after_check"] = True
+                                v["files_edited_after"] = after_files
+                        else:
+                            v.pop("edited_after_check", None)
+                            v.pop("files_edited_after", None)
+                        v.pop("transcript_contradicted", None)
+                    elif matched.get("exit_code") is not None:
+                        v["transcript_contradicted"] = True
+                else:
+                    v.pop("transcript_check_id", None)
+                    v.pop("transcript_contradicted", None)
+            else:
+                v.setdefault("grounding", "self_reported")
+
+            # Auto-compute watched_hashes so future edits automatically invalidate freshness!
+            wpaths = v.get("watched_paths")
+            whashes: dict[str, str] = {}
+            if isinstance(wpaths, list) and wpaths:
+                for wp in wpaths:
+                    rel = wt.norm_rel(str(wp))
+                    res, err = wt.safe_resolve_child(root, rel)
+                    if not err and res is not None:
+                        whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
+            elif v.get("inspected_path"):
+                rel = wt.norm_rel(str(v["inspected_path"]))
+                res, err = wt.safe_resolve_child(root, rel)
+                if not err and res is not None:
+                    whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
+            else:
+                # Default: bind to worktree digest + session touched files
+                if current_wt.get("is_git"):
+                    whashes["__worktree__"] = current_wt["worktree_digest"]
+                for rel in session_touched_files[:10]:
+                    res, err = wt.safe_resolve_child(root, rel)
+                    if not err and res is not None:
+                        whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
+            v["watched_hashes"] = whashes
+        else:
+            if v.get("grounding") == "self_reported":
+                v["grounding"] = "inherited"
+
+        # Compute live freshness
+        freshness, reasons = schema.check_watched_freshness(
+            root, v, current_worktree_digest=current_wt.get("worktree_digest")
+        )
+        v["freshness"] = freshness
+        if freshness == "stale":
+            v["stale_reasons"] = reasons
+        else:
+            v.pop("stale_reasons", None)
+
+    # Goal & Next
+    prev_goal = (prev_handoff or {}).get("goal") or {}
+    goal = dict(prev_goal)
+    if isinstance(delta.get("goal"), dict):
+        goal.update(delta["goal"])
+    goal.setdefault("scope_changes", [])
+
+    prev_next = (prev_handoff or {}).get("next") or {}
+    nxt = dict(prev_next)
+    if isinstance(delta.get("next"), dict):
+        nxt.update(delta["next"])
+    nxt.setdefault("preconditions", [])
+    nxt.setdefault("preread", [])
+    nxt.setdefault("remaining_steps", [])
+
+    # Enrich preread items with slice_sha256 deterministically
+    enriched_preread: list[dict[str, Any]] = []
+    for pr in nxt.get("preread") or []:
+        if not isinstance(pr, dict):
+            enriched_preread.append(pr)
+            continue
+        item = dict(pr)
+        rel = wt.norm_rel(str(item.get("path", "")))
+        item["path"] = rel
+        info = wt.read_slice_info(root, rel, item.get("lines"))
+        if info["status"] == "ok":
+            item["slice_sha256"] = info["slice_sha256"]
+            item["total_lines"] = info["total_lines"]
+        enriched_preread.append(item)
+    nxt["preread"] = enriched_preread
+
+    session_scope = str(
+        delta.get("session_scope") or prev_meta.get("session_scope") or ""
+    ).strip()
+
+    session_delta_summary: dict[str, Any] = {
+        "commits": drift["commits_since_prev"][:10],
+        "added": drift["dirty_added"][:15],
+        "modified": drift["dirty_modified"][:15],
+        "deleted": drift["dirty_deleted"][:15],
+        "cleared": drift["dirty_removed"][:15],
+        "unchanged_preexisting_dirty": drift["unchanged_preexisting_dirty_count"],
+    }
+    if len(drift["dirty_added"]) > 15:
+        session_delta_summary["added_more"] = len(drift["dirty_added"]) - 15
+    if len(drift["dirty_modified"]) > 15:
+        session_delta_summary["modified_more"] = len(drift["dirty_modified"]) - 15
+
+    composed: dict[str, Any] = {
+        "meta": {
+            "schema": schema.HANDOFF_SCHEMA_VERSION,
+            "updated_at": schema.now_iso(),
+            "session_scope": session_scope,
+            "branch": current_wt["branch"],
+            "head_sha": current_wt["head_sha"],
+            "scope_path": current_wt["scope_path"],
+            "working_tree_state": current_wt["working_tree_state"],
+            "worktree_digest": current_wt["worktree_digest"],
+            "session_delta": session_delta_summary,
+        },
+        "goal": goal,
+        "constraints": constraints,
+        "decisions": decisions,
+        "work": work_items,
+        "verifications": verifications,
+        "pitfalls": pitfalls,
+        "open": open_items,
+        "next": nxt,
+    }
+
+    deleted_paths = set(drift.get("dirty_deleted") or []) | set(drift.get("dirty_removed") or [])
+    for rel, fp in current_wt.get("files", {}).items():
+        if "D" in str(fp.get("xy", "")):
+            deleted_paths.add(rel)
+
+    h_report = schema.validate_handoff(
+        root,
+        composed,
+        evidence_cache=ev_cache,
+        deleted_paths=deleted_paths,
+        current_worktree_digest=current_wt.get("worktree_digest"),
+    )
+
+    project_doc = _sync_project_doc(
+        root,
+        prev_doc,
+        composed,
+        delta.get("project_doc"),
+        resolved_constraints=res_constraints,
+        resolved_pitfalls=res_pitfalls,
+        resolved_decisions=res_decisions,
+        prune_dead=prune_dead,
+    )
+    d_report = schema.validate_project_doc(root, project_doc)
+
+    all_errors = h_report.errors + d_report.errors
+    all_warnings = h_report.warnings + d_report.warnings
+    handoff_bytes = len(schema.serialize_compact(composed).encode("utf-8"))
+    doc_bytes = len(schema.serialize_compact(project_doc).encode("utf-8"))
+
+    for err in all_errors:
+        print(f"ERROR: {err}")
+    for warn in all_warnings:
+        print(f"WARNING: {warn}")
+
+    failed = bool(all_errors) or (strict and bool(all_warnings))
+    if preview or failed:
+        status_word = "FAIL" if failed else "PREVIEW_OK"
+        print(
+            f"{status_word}: handoff={handoff_bytes}B project_doc={doc_bytes}B "
+            f"errors={len(all_errors)} warnings={len(all_warnings)}"
+        )
+        return 1 if failed else 0
+
+    # Atomic writes + snapshot update
+    _atomic_write_json(sdir / wt.HANDOFF_FILE, composed)
+    _atomic_write_json(sdir / wt.PROJECT_DOC_FILE, project_doc)
+    _atomic_write_json(
+        sdir / wt.SNAPSHOT_FILE,
+        {
+            "captured_at": composed["meta"]["updated_at"],
+            "branch": current_wt["branch"],
+            "head_sha": current_wt["head_sha"],
+            "worktree_digest": current_wt["worktree_digest"],
+            "files": current_wt["files"],
+        },
+    )
+
+    # Clean up default delta file on success
+    if used_default_delta and default_delta.is_file():
+        try:
+            default_delta.unlink()
+        except OSError:
+            pass
+
+    grad = project_doc.get("graduation_queue") or []
+    print(
+        json.dumps(
+            {
+                "status": "SAVED",
+                "handoff_path": str(sdir / wt.HANDOFF_FILE),
+                "handoff_bytes": handoff_bytes,
+                "project_doc_path": str(sdir / wt.PROJECT_DOC_FILE),
+                "project_doc_bytes": doc_bytes,
+                "warnings": all_warnings,
+                "graduation_queue": grad,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_resume(
+    root: Path,
+    *,
+    inline_preread: bool = True,
+    run_probes: bool = True,
+) -> int:
+    """Single-command AI cold-start boot packet with drift, staleness, slice hashes & safe probes."""
+    root = wt.resolve_root(root)
+    sdir = wt.state_dir(root)
+    handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    project_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
+    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
+    current_wt = wt.capture_worktree(root)
+
+    if handoff is None:
+        legacy = wt.parse_legacy_markdown(root / wt.LEGACY_HANDOFF_NAME)
+        if legacy:
             print(
-                recall(
-                    args.transcript,
-                    max_turns=args.max_turns,
-                    max_per_turn=args.max_per_turn,
-                    max_chars=args.max_chars,
+                json.dumps(
+                    {
+                        "status": "LEGACY_MARKDOWN_FOUND",
+                        "message": "No .agent-handoff/handoff.json found; legacy 项目开发交接.md loaded.",
+                        "legacy": legacy,
+                        "current_workspace": {
+                            "branch": current_wt["branch"],
+                            "head_sha": current_wt["head_sha"],
+                            "working_tree_state": current_wt["working_tree_state"],
+                        },
+                    },
+                    ensure_ascii=False,
+                    indent=2,
                 )
             )
             return 0
-        return save(
-            args.root,
-            preview=args.preview,
-            strict=args.strict,
-            session_scope=args.session_scope,
+        print(json.dumps({"status": "NO_HANDOFF", "root": str(root)}, ensure_ascii=False))
+        return 1
+
+    meta = handoff.get("meta") or {}
+    drift = wt.diff_worktree(
+        root,
+        current_wt,
+        prev_snap,
+        prev_head=meta.get("head_sha"),
+        prev_branch=meta.get("branch"),
+        prev_scope=meta.get("scope_path"),
+    )
+
+    # Live freshness check for every verification
+    live_verifications: list[dict[str, Any]] = []
+    stale_count = 0
+    for v in handoff.get("verifications") or []:
+        freshness, reasons = schema.check_watched_freshness(
+            root, v, current_worktree_digest=current_wt.get("worktree_digest")
         )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if freshness == "stale":
+            stale_count += 1
+        item = {
+            "id": v.get("id"),
+            "claim": v.get("claim"),
+            "cmd": v.get("cmd"),
+            "status": v.get("status"),
+            "grounding": v.get("grounding"),
+            "freshness": freshness,
+            "evidence": v.get("evidence"),
+            "checked_at": v.get("checked_at"),
+        }
+        if reasons:
+            item["stale_reasons"] = reasons
+        live_verifications.append(item)
+
+    # Live preread integrity check + bounded inline slices
+    live_preread: list[dict[str, Any]] = []
+    preread_budget = 6_000
+    for pr in (handoff.get("next") or {}).get("preread") or []:
+        rel = wt.norm_rel(str(pr.get("path", "")))
+        info = wt.read_slice_info(root, rel, pr.get("lines"), max_inline_chars=1600)
+        entry: dict[str, Any] = {
+            "path": rel,
+            "lines": pr.get("lines"),
+            "reason": pr.get("reason"),
+        }
+        if info["status"] != "ok":
+            entry["integrity"] = info["status"].upper()
+            entry["error"] = info.get("error")
+        else:
+            expected = pr.get("slice_sha256")
+            if expected and info["slice_sha256"] != expected:
+                entry["integrity"] = "MODIFIED_SINCE_HANDOFF"
+            else:
+                entry["integrity"] = "VALID"
+            entry["total_lines"] = info["total_lines"]
+            if inline_preread and preread_budget > 0:
+                txt = info["text"][:preread_budget]
+                entry["content"] = txt
+                preread_budget -= len(txt)
+        live_preread.append(entry)
+
+    # Live safe precondition probes
+    live_probes: list[dict[str, Any]] = []
+    for p in (handoff.get("next") or {}).get("preconditions") or []:
+        if run_probes:
+            live_probes.append(schema.evaluate_precondition(root, p))
+        else:
+            live_probes.append(p)
+
+    # Alert banner for high-priority anomalies
+    alerts: list[str] = []
+    if drift["branch_changed"]:
+        alerts.append(f"BRANCH_DRIFT: {drift.get('branch_change')}")
+    if drift["head_changed"]:
+        alerts.append(
+            f"HEAD_DRIFT: {len(drift['commits_since_prev'])} commit(s) since handoff"
+            + (" [HISTORY_REWRITTEN]" if drift["history_rewritten"] else "")
+            + (" [BASELINE_MISSING]" if drift["baseline_missing"] else "")
+        )
+    if drift["dirty_drift"]:
+        parts = []
+        if drift["dirty_added"]:
+            parts.append(f"+{len(drift['dirty_added'])} added ({', '.join(drift['dirty_added'][:3])})")
+        if drift["dirty_modified"]:
+            parts.append(f"~{len(drift['dirty_modified'])} modified ({', '.join(drift['dirty_modified'][:3])})")
+        if drift["dirty_deleted"]:
+            parts.append(f"-{len(drift['dirty_deleted'])} deleted ({', '.join(drift['dirty_deleted'][:3])})")
+        if drift["dirty_removed"]:
+            parts.append(f"{len(drift['dirty_removed'])} cleared")
+        alerts.append("DIRTY_WORKTREE_DRIFT: " + ", ".join(parts) + " since handoff")
+    if stale_count:
+        alerts.append(f"STALE_VERIFICATIONS: {stale_count} verification(s) invalidated by later edits")
+    broken_pr = [p["path"] for p in live_preread if p.get("integrity") not in {"VALID", "MODIFIED_SINCE_HANDOFF"}]
+    if broken_pr:
+        alerts.append(f"BROKEN_PREREAD: {', '.join(broken_pr)}")
+    failed_probes = [p for p in live_probes if p.get("passed") is False]
+    if failed_probes:
+        alerts.append(
+            "FAILED_PRECONDITIONS: "
+            + ", ".join(f"{p.get('kind')}({p.get('target')}): {p.get('detail')}" for p in failed_probes)
+        )
+
+    dirty_diff_preview = ""
+    if current_wt.get("is_git") and drift["dirty_modified"]:
+        diff_proc = wt.git_run(
+            root, "diff", "--unified=1", "--", *drift["dirty_modified"][:5]
+        )
+        if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+            dirty_diff_preview = schema.redact_secrets(diff_proc.stdout.strip())[:1400]
+
+    boot_packet: dict[str, Any] = {
+        "status": "DRIFT_OR_ALERT" if alerts else "READY",
+        "alerts": alerts,
+        "workspace_drift": {
+            "branch": current_wt["branch"],
+            "head_sha": current_wt["head_sha"],
+            "working_tree_state": current_wt["working_tree_state"],
+            "has_drift": drift["has_drift"],
+            "commits_since_handoff": drift["commits_since_prev"],
+            "dirty_added_since_handoff": drift["dirty_added"][:15],
+            "dirty_modified_since_handoff": drift["dirty_modified"][:15],
+            "dirty_deleted_since_handoff": drift["dirty_deleted"][:15],
+            "dirty_cleared_since_handoff": drift["dirty_removed"][:15],
+            "dirty_diff_preview": dirty_diff_preview,
+        },
+        "goal": handoff.get("goal"),
+        "constraints": handoff.get("constraints"),
+        "decisions": handoff.get("decisions"),
+        "work": handoff.get("work"),
+        "verifications": live_verifications,
+        "pitfalls": handoff.get("pitfalls"),
+        "open": handoff.get("open"),
+        "next": {
+            "first_action": (handoff.get("next") or {}).get("first_action"),
+            "acceptance": (handoff.get("next") or {}).get("acceptance"),
+            "preconditions": live_probes,
+            "preread": live_preread,
+            "remaining_steps": (handoff.get("next") or {}).get("remaining_steps"),
+        },
+        "project_doc_summary": {
+            "commands": (project_doc or {}).get("commands", []),
+            "invariants": (project_doc or {}).get("invariants", []),
+            "graduation_queue": (project_doc or {}).get("graduation_queue", []),
+        }
+        if project_doc
+        else None,
+    }
+    print(json.dumps(boot_packet, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
+    """Audit .agent-handoff/project-doc.json & handoff.json for dead refs, bloat, and graduation."""
+    root = wt.resolve_root(root)
+    sdir = wt.state_dir(root)
+    handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
+
+    if doc is None:
+        print(json.dumps({"status": "NO_PROJECT_DOC", "path": str(sdir / wt.PROJECT_DOC_FILE)}))
+        return 0
+
+    if prune_dead and handoff is not None:
+        doc = _sync_project_doc(
+            root,
+            doc,
+            handoff,
+            None,
+            resolved_constraints=[],
+            resolved_pitfalls=[],
+            resolved_decisions=[],
+            prune_dead=True,
+        )
+        _atomic_write_json(sdir / wt.PROJECT_DOC_FILE, doc)
+
+    d_report = schema.validate_project_doc(root, doc)
+    h_report = (
+        schema.validate_handoff(root, handoff)
+        if handoff is not None
+        else schema.ValidationReport()
+    )
+    out = {
+        "status": "OK" if (d_report.ok and h_report.ok) else "FAIL",
+        "project_doc_bytes": len(schema.serialize_compact(doc).encode("utf-8")),
+        "errors": d_report.errors + h_report.errors,
+        "warnings": d_report.warnings + h_report.warnings,
+        "graduation_queue": doc.get("graduation_queue") or [],
+        "pruned_dead": prune_dead,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if (d_report.ok and h_report.ok) else 1
+
+
+def cmd_validate(root: Path, *, strict: bool = False) -> int:
+    root = wt.resolve_root(root)
+    sdir = wt.state_dir(root)
+    handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    if handoff is None:
+        print(f"FAIL: missing {sdir / wt.HANDOFF_FILE}")
+        return 1
+    current_wt = wt.capture_worktree(root)
+    h_rep = schema.validate_handoff(
+        root, handoff, current_worktree_digest=current_wt.get("worktree_digest")
+    )
+    doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
+    d_rep = schema.validate_project_doc(root, doc) if doc is not None else schema.ValidationReport()
+    for e in h_rep.errors + d_rep.errors:
+        print(f"ERROR: {e}")
+    for w in h_rep.warnings + d_rep.warnings:
+        print(f"WARNING: {w}")
+    code = 1 if (h_rep.exit_code(strict=strict) or d_rep.exit_code(strict=strict)) else 0
+    print(f"{'PASS' if code == 0 else 'FAIL'}: {sdir / wt.HANDOFF_FILE}")
+    return code
+
+
+def cmd_inspect(root: Path) -> int:
+    """Backwards-compatible lightweight read-only inspect summary."""
+    return cmd_harvest(root, None)
+
+
+def main(argv: list[str] | None = None) -> int:
+    schema.use_utf8_output()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    p_harvest = sub.add_parser("harvest", help="Harvest deterministic workspace + transcript facts")
+    p_harvest.add_argument("--root", type=Path, default=Path("."))
+    p_harvest.add_argument("--transcript", type=Path, default=None)
+
+    p_commit = sub.add_parser("commit", help="Merge typed delta, run hard gates, save atomically")
+    p_commit.add_argument("--root", type=Path, default=Path("."))
+    p_commit.add_argument("--delta", type=str, default=None)
+    p_commit.add_argument("--preview", action="store_true")
+    p_commit.add_argument("--strict", action="store_true")
+    p_commit.add_argument("--prune-dead", action="store_true")
+
+    p_resume = sub.add_parser("resume", help="Emit single-command AI cold-start boot packet")
+    p_resume.add_argument("--root", type=Path, default=Path("."))
+    p_resume.add_argument("--no-inline-preread", action="store_true")
+    p_resume.add_argument("--no-probes", action="store_true")
+
+    p_audit = sub.add_parser("audit-docs", help="Audit AI project-doc.json and graduation queue")
+    p_audit.add_argument("--root", type=Path, default=Path("."))
+    p_audit.add_argument("--prune-dead", action="store_true")
+
+    p_val = sub.add_parser("validate", help="Validate saved handoff.json and project-doc.json")
+    p_val.add_argument("--root", type=Path, default=Path("."))
+    p_val.add_argument("--strict", action="store_true")
+
+    p_insp = sub.add_parser("inspect", help="Read-only alias for harvest without transcript")
+    p_insp.add_argument("--root", type=Path, default=Path("."))
+
+    args = parser.parse_args(argv)
+    try:
+        if args.mode == "harvest":
+            return cmd_harvest(args.root, args.transcript)
+        if args.mode == "commit":
+            return cmd_commit(
+                args.root,
+                args.delta,
+                preview=args.preview,
+                strict=args.strict,
+                prune_dead=args.prune_dead,
+            )
+        if args.mode == "resume":
+            return cmd_resume(
+                args.root,
+                inline_preread=not args.no_inline_preread,
+                run_probes=not args.no_probes,
+            )
+        if args.mode == "audit-docs":
+            return cmd_audit_docs(args.root, prune_dead=args.prune_dead)
+        if args.mode == "validate":
+            return cmd_validate(args.root, strict=args.strict)
+        return cmd_inspect(args.root)
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"FAIL: {exc}")
         return 1
 

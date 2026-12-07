@@ -20,16 +20,20 @@ REQUIRED = (
     ROOT / "tools" / "test_regressions.py",
     SKILL / "SKILL.md",
     SKILL / "agents" / "openai.yaml",
-    SKILL / "scripts" / "validate_handoff.py",
+    SKILL / "scripts" / "worktree_tracker.py",
+    SKILL / "scripts" / "handoff_schema.py",
+    SKILL / "scripts" / "transcript_harvester.py",
     SKILL / "scripts" / "manage_handoff.py",
-    SKILL / "references" / "consumer-contract.md",
-    SKILL / "references" / "evidence-patterns.md",
+    SKILL / "scripts" / "test_handoff.py",
 )
 OBSOLETE = (
+    SKILL / "scripts" / "validate_handoff.py",
     SKILL / "scripts" / "process_handoff.py",
     SKILL / "scripts" / "jev_client.py",
     SKILL / "scripts" / "capture_handoff.py",
     SKILL / "scripts" / "triage_handoff.py",
+    SKILL / "references" / "consumer-contract.md",
+    SKILL / "references" / "evidence-patterns.md",
     SKILL / "references" / "jev-review.md",
     SKILL / "references" / "process-workflow.md",
 )
@@ -73,7 +77,7 @@ def main() -> int:
                 )
 
     skill_text = (SKILL / "SKILL.md").read_text(encoding="utf-8") if (SKILL / "SKILL.md").is_file() else ""
-    frontmatter = re.match(r"^---\n(?P<body>.*?)\n---\n", skill_text, re.DOTALL)
+    frontmatter = re.match(r"^---\r?\n(?P<body>.*?)\r?\n---\r?\n", skill_text, re.DOTALL)
     version = ""
     if not frontmatter:
         errors.append("SKILL.md is missing YAML frontmatter")

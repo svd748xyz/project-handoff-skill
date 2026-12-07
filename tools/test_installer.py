@@ -11,7 +11,7 @@ import install
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="project-handoff-installer-test-") as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
 
         expected_claude = root / "home" / ".claude" / "skills" / "project-handoff"
         actual_claude = install.default_destination(
@@ -59,7 +59,14 @@ def main() -> int:
             destination=copilot_destination,
             claude_explicit_only=False,
         )
-        assert (copilot_destination / "scripts" / "validate_handoff.py").is_file()
+        for script_name in (
+            "manage_handoff.py",
+            "handoff_schema.py",
+            "worktree_tracker.py",
+            "transcript_harvester.py",
+            "test_handoff.py",
+        ):
+            assert (copilot_destination / "scripts" / script_name).is_file(), script_name
         assert not (copilot_destination / "agents").exists()
 
         try:
