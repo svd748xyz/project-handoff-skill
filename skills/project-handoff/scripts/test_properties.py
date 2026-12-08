@@ -92,7 +92,10 @@ def _rmtree_ro(path: Path) -> None:
         except OSError:
             pass
     if path.exists():
-        shutil.rmtree(path, onexc=_onexc)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_onexc)
+        else:
+            shutil.rmtree(path, onerror=_onexc)
 
 
 def _run_cli(*args: str) -> tuple[int, str]:
