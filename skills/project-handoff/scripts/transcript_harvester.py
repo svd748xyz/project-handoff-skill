@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-harness deterministic transcript harvester (Antigravity, Claude Code, Codex)."""
+"""Streaming O(N) multi-harness transcript harvester (Antigravity, Claude Code, Codex)."""
 
 from __future__ import annotations
 
+import functools
+import itertools
 import json
+import os
 import re
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +34,28 @@ EXIT_CODE_RE = re.compile(
     re.IGNORECASE,
 )
 BG_TASK_START_RE = re.compile(r"background task with task id:\s*([^\s]+)")
-BG_TASK_FINISH_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:', re.IGNORECASE)
-COUNT_SUMMARY_RE = re.compile(
-    r"(\d[\d,]*\s*(?:passed|failed|skipped|errors?|tests?|OK|通过|失败)"
-    r"|\b\d+/\d+\s*(?:OK|PASS|passed|通过)\b"
-    r"|\bPASS\b|\bFAIL\b)",
+BG_TASK_FINISH_RE = re.compile(
+    r'Task id\s+"([^"]+)"\s+finished with result:',
     re.IGNORECASE,
 )
+COUNT_SUMMARY_RE = re.compile(
+    r"(\d[\d,]*\s*(?:passed|failed|skipped|errors?|tests?|OK|通过|失败)|"
+    r"\b\d+/\d+\s*(?:OK|PASS|passed|通过)\b|\bPASS\b|\bFAIL\b)",
+    re.IGNORECASE,
+)
+
+_PASS_RE = re.compile(r"\bPASS(?:ED)?\b")
+_FAIL_RE = re.compile(r"\b(?:FAIL(?:ED)?|ERROR|REJECTED|EXCEPTION|TRACEBACK)\b", re.IGNORECASE)
+_WS_RE = re.compile(r"\s+")
+_PY_B_RE = re.compile(r"\bpython3?\s+-B\s+")
+_PWSH_RE = re.compile(r"\bpwsh\s+-NoProfile\s+-File\s+", re.IGNORECASE)
+_HEADER_RE = re.compile(
+    r"(?m)^(?:(?:Created At|Completed At):.*|"
+    r"Command exited with code\s+-?\d+\.?\s*|Command output:\s*)$"
+)
+_RUNNER_PREFIX_RE = re.compile(r"^(?:python3?\s+-m\s+|py\s+-3\s+-m\s+|uv\s+run\s+|npx\s+)")
+_PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$", re.MULTILINE)
+
 SHELL_TOOL_NAMES = {
     "run_command",
     "Bash",
@@ -51,24 +70,30 @@ EDIT_TOOL_NAMES = {
     "Edit",
     "Write",
     "MultiEdit",
+    "apply_patch",
     "mcp_agy-dart_fast_apply_edits",
 }
+_NON_TEXT_BLOCK_TYPES = {"tool_result", "tool_use", "function_call", "function_call_output"}
+_JSON_DECODE = json.JSONDecoder().decode
 
 
-def _unquote_arg(val: Any) -> Any:
-    """Antigravity transcripts sometimes store arg values as JSON-encoded strings."""
-    if not isinstance(val, str):
-        return val
-    s = val.strip()
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "{" and s[-1] == "}") or (s[0] == "[" and s[-1] == "]")):
+def _unquote(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if len(stripped) < 2:
+        return value
+    if stripped[0] == '"' and stripped[-1] == '"' and "\\" not in stripped:
+        return stripped[1:-1]
+    if stripped[0] + stripped[-1] in ('""', "{}", "[]"):
         try:
-            return json.loads(s)
+            return _JSON_DECODE(stripped)
         except json.JSONDecodeError:
-            return val
-    return val
+            return value
+    return value
 
 
-def _text_from_content(content: Any) -> str:
+def _extract_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -77,8 +102,7 @@ def _text_from_content(content: Any) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
-                kind = str(item.get("type", "")).lower()
-                if kind in {"tool_result", "tool_use", "function_call", "function_call_output"}:
+                if str(item.get("type", "")).lower() in _NON_TEXT_BLOCK_TYPES:
                     continue
                 for key in ("text", "input_text", "content", "message"):
                     val = item.get(key)
@@ -87,141 +111,131 @@ def _text_from_content(content: Any) -> str:
                         break
         return "\n".join(parts)
     if isinstance(content, dict):
-        return _text_from_content(content.get("text") or content.get("content") or "")
+        return _extract_text(content.get("text") or content.get("content") or "")
     return ""
 
 
 def _shorten(text: str, limit: int) -> str:
-    compact = re.sub(r"\s+", " ", text).strip()
-    compact = schema.redact_secrets(compact)
-    if len(compact) <= limit:
-        return compact
+    cleaned = schema.redact_secrets(_WS_RE.sub(" ", text).strip())
+    if len(cleaned) <= limit:
+        return cleaned
     if limit < 24:
-        return compact[:limit]
+        return cleaned[:limit]
     head = int(limit * 0.65)
     tail = limit - head - 3
-    return compact[:head].rstrip() + " … " + compact[-tail:].lstrip()
+    return cleaned[:head].rstrip() + " … " + cleaned[-tail:].lstrip()
 
 
+@functools.lru_cache(maxsize=512)
 def normalize_cmd(cmd: str) -> str:
-    s = re.sub(r"\s+", " ", cmd.strip())
-    # Strip outer quotes and minor flags noise for reliable matching
-    s = re.sub(r"\bpython3?\s+-B\s+", "python ", s)
-    s = re.sub(r"\bpwsh\s+-NoProfile\s+-File\s+", "pwsh ", s, flags=re.IGNORECASE)
-    return s.casefold()
+    collapsed = _WS_RE.sub(" ", cmd.strip())
+    collapsed = _PY_B_RE.sub("python ", collapsed)
+    collapsed = _PWSH_RE.sub("pwsh ", collapsed)
+    return collapsed.casefold()
 
 
-def _extract_exit_code(output_text: str, status: str = "", is_error: bool = False) -> int | None:
-    m = EXIT_CODE_RE.search(output_text)
-    if m:
+def _extract_exit_code(output: str, status: str = "", is_error: bool = False) -> int | None:
+    match = EXIT_CODE_RE.search(output)
+    if match:
         try:
-            return int(m.group(1))
+            return int(match.group(1))
         except ValueError:
             pass
     if status.upper() == "ERROR" or is_error:
         return 1
-    if "PASS" in output_text and "FAIL" not in output_text:
+    if _PASS_RE.search(output) and not _FAIL_RE.search(output):
         return 0
     return None
 
 
-def _summarize_output(output_text: str) -> str:
-    cleaned = output_text
-    # Strip Antigravity header timestamps
-    cleaned = re.sub(r"(?m)^(?:Created At|Completed At):.*$", "", cleaned)
-    cleaned = re.sub(r"(?m)^Command exited with code\s+-?\d+\.?\s*$", "", cleaned)
-    cleaned = re.sub(r"(?m)^Command output:\s*$", "", cleaned)
-    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+def _summarize_output(output: str) -> str:
+    if "Created At:" in output or "Completed At:" in output or "Command " in output:
+        cleaned = _HEADER_RE.sub("", output)
+    else:
+        cleaned = output
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     if not lines:
         return ""
-    interesting = [ln for ln in lines if COUNT_SUMMARY_RE.search(ln)]
-    picked = interesting[-2:] if interesting else lines[-2:]
-    return _shorten(" | ".join(picked), 240)
+    highlights = [line for line in lines if COUNT_SUMMARY_RE.search(line)]
+    chosen = highlights[-2:] if highlights else lines[-2:]
+    return _shorten(" | ".join(chosen), 240)
 
 
 def _extract_edit_paths(tool_name: str, args: dict[str, Any]) -> list[str]:
-    paths: list[str] = []
     if tool_name in {"edit_file", "write_file"}:
-        p = _unquote_arg(args.get("Path") or args.get("path"))
-        if isinstance(p, str) and p.strip():
-            paths.append(p.strip())
-    elif tool_name in {"Edit", "Write", "MultiEdit"}:
-        p = args.get("file_path") or args.get("path")
-        if isinstance(p, str) and p.strip():
-            paths.append(p.strip())
-    elif tool_name == "mcp_agy-dart_fast_apply_edits":
-        edits = _unquote_arg(args.get("edits"))
-        if isinstance(edits, list):
-            for e in edits:
-                if isinstance(e, dict) and isinstance(e.get("path"), str):
-                    paths.append(e["path"].strip())
-    return paths
+        path = _unquote(args.get("Path") or args.get("path"))
+        return [path.strip()] if isinstance(path, str) and path.strip() else []
+    if tool_name in {"Edit", "Write", "MultiEdit"}:
+        path = args.get("file_path") or args.get("path")
+        return [path.strip()] if isinstance(path, str) and path.strip() else []
+    if tool_name == "apply_patch":
+        patch = args.get("input") or args.get("patch") or ""
+        if not isinstance(patch, str):
+            return []
+        return [m.group(1).strip() for m in _PATCH_FILE_RE.finditer(patch)]
+    if tool_name == "mcp_agy-dart_fast_apply_edits":
+        edits = _unquote(args.get("edits"))
+        if not isinstance(edits, list):
+            return []
+        return [
+            e["path"].strip()
+            for e in edits
+            if isinstance(e, dict) and isinstance(e.get("path"), str)
+        ]
+    return []
 
 
-def _extract_commands(tool_name: str, args: dict[str, Any]) -> list[str]:
-    cmds: list[str] = []
+def _extract_cmds(tool_name: str, args: dict[str, Any]) -> list[str]:
     if tool_name == "run_command":
-        c = _unquote_arg(args.get("CommandLine"))
-        if isinstance(c, str) and c.strip():
-            cmds.append(c.strip())
-    elif tool_name in {"Bash", "bash", "shell_command", "exec_command"}:
-        c = args.get("command") or args.get("cmd")
-        if isinstance(c, str) and c.strip():
-            cmds.append(c.strip())
-    elif tool_name == "mcp_agy-dart_fast_run_checks":
-        items = _unquote_arg(args.get("commands"))
-        if isinstance(items, list):
-            for it in items:
-                if isinstance(it, dict) and isinstance(it.get("command"), str):
-                    cmds.append(it["command"].strip())
-    elif tool_name == "mcp_agy-dart_fast_apply_edits":
-        v = _unquote_arg(args.get("verify"))
-        if isinstance(v, str) and v.strip():
-            cmds.append(v.strip())
-    return cmds
+        cmd = _unquote(args.get("CommandLine"))
+        return [cmd.strip()] if isinstance(cmd, str) and cmd.strip() else []
+    if tool_name in {"Bash", "bash", "shell_command", "exec_command"}:
+        cmd = args.get("command") or args.get("cmd")
+        return [cmd.strip()] if isinstance(cmd, str) and cmd.strip() else []
+    if tool_name == "mcp_agy-dart_fast_run_checks":
+        items = _unquote(args.get("commands"))
+        if not isinstance(items, list):
+            return []
+        return [
+            item["command"].strip()
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("command"), str)
+        ]
+    if tool_name == "mcp_agy-dart_fast_apply_edits":
+        cmd = _unquote(args.get("verify"))
+        return [cmd.strip()] if isinstance(cmd, str) and cmd.strip() else []
+    return []
 
 
-def _normalize_edit_path(raw_path: str, root: Path | None) -> str:
-    p = raw_path.strip().strip('"').strip("'")
-    if root is not None:
-        try:
-            rp = Path(p).resolve(strict=False)
-            return wt.norm_rel(str(rp.relative_to(root)))
-        except (ValueError, OSError):
-            pass
-    return wt.norm_rel(p)
-
-
-def _extract_user_turn(record: dict[str, Any]) -> str | None:
-    rec_type = str(record.get("type", ""))
+def _extract_user_turn(rec: dict[str, Any], rec_type: str) -> str | None:
     raw = ""
     if rec_type == "USER_INPUT":
-        raw = _text_from_content(record.get("content"))
+        raw = _extract_text(rec.get("content"))
     elif rec_type == "user":
-        if record.get("isMeta") or record.get("isCompactSummary"):
+        if rec.get("isMeta") or rec.get("isCompactSummary"):
             return None
-        message = record.get("message")
-        raw = _text_from_content(
-            message.get("content") if isinstance(message, dict) else record.get("content")
-        )
-    elif rec_type == "event_msg" and isinstance(record.get("payload"), dict):
-        payload = record["payload"]
-        if payload.get("type") == "user_message":
-            raw = _text_from_content(payload.get("message"))
-    elif rec_type == "response_item" and isinstance(record.get("payload"), dict):
-        payload = record["payload"]
-        if payload.get("type") == "message" and payload.get("role") == "user":
-            raw = _text_from_content(payload.get("content"))
-    elif record.get("role") == "user":
-        raw = _text_from_content(record.get("content"))
+        msg = rec.get("message")
+        raw = _extract_text(msg.get("content") if isinstance(msg, dict) else rec.get("content"))
+    elif rec_type in {"event_msg", "response_item"}:
+        payload = rec.get("payload")
+        if isinstance(payload, dict):
+            if rec_type == "event_msg" and payload.get("type") == "user_message":
+                raw = _extract_text(payload.get("message"))
+            elif (
+                rec_type == "response_item"
+                and payload.get("type") == "message"
+                and payload.get("role") == "user"
+            ):
+                raw = _extract_text(payload.get("content"))
+    elif rec.get("role") == "user":
+        raw = _extract_text(rec.get("content"))
 
     raw = raw.strip()
-    if not raw:
-        return None
-    wrapped = USER_REQUEST_RE.search(raw)
-    if wrapped:
-        raw = wrapped.group(1).strip()
-    if not raw or any(raw.startswith(prefix) for prefix in SKIP_USER_TURN_PREFIXES):
+    if raw:
+        req_match = USER_REQUEST_RE.search(raw)
+        if req_match:
+            raw = req_match.group(1).strip()
+    if not raw or raw.startswith(SKIP_USER_TURN_PREFIXES):
         return None
     return raw
 
@@ -234,289 +248,389 @@ def harvest_transcript(
     max_checks: int = 30,
     max_failures: int = 12,
 ) -> dict[str, Any]:
-    """Deterministically mine user directives, verified commands, failures, and edits."""
+    """Harvest user turns, file edits, checks, and failure-to-fix traces in O(N)."""
     path = transcript_path.expanduser().resolve(strict=True)
     if not path.is_file():
         raise ValueError(f"transcript must be an existing file: {path}")
 
-    records: list[dict[str, Any]] = []
+    root_prefix = (str(root).replace("\\", "/").rstrip("/") + "/") if root is not None else None
+    root_prefix_ci = (
+        root_prefix.casefold() if (root_prefix is not None and os.name == "nt") else root_prefix
+    )
+    path_cache: dict[str, str] = {}
+    cmd_cache: dict[str, tuple[str, str]] = {}
+    output_cache: dict[tuple[str, str, bool, bool], tuple[int | None, str, str | None]] = {}
+
+    def _norm_edit_path(raw_path: str) -> str:
+        cached = path_cache.get(raw_path)
+        if cached is not None:
+            return cached
+        cleaned = raw_path.strip().strip('"').strip("'")
+        rel: str | None = None
+        if root is not None and root_prefix is not None:
+            fwd = cleaned.replace("\\", "/")
+            cmp_fwd = fwd.casefold() if os.name == "nt" else fwd
+            if cmp_fwd.startswith(root_prefix_ci or "") and ".." not in fwd:
+                rel = wt.norm_rel(fwd[len(root_prefix) :].lstrip("/"))
+            else:
+                try:
+                    rel = wt.norm_rel(str(Path(cleaned).resolve(strict=False).relative_to(root)))
+                except (ValueError, OSError):
+                    pass
+        result = rel if rel is not None else wt.norm_rel(cleaned)
+        path_cache[raw_path] = result
+        return result
+
+    turns: list[dict[str, Any]] = []
+    events: list[tuple[str, Any]] = []
+    compactions = 0
     malformed = 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            s = line.strip()
-            if not s:
+
+    pending_calls: dict[str, tuple[str, dict[str, Any], str]] = {}
+    pending_bg_tasks: dict[str, list[dict[str, Any]]] = {}
+    ag_queue: deque[tuple[str, dict[str, Any], str] | None] = deque()
+
+    def _record_tool(
+        tool_name: str,
+        args: dict[str, Any],
+        output_text: str,
+        timestamp: str,
+        *,
+        status: str = "",
+        is_error: bool = False,
+        default_ok: bool = False,
+    ) -> None:
+        if tool_name in EDIT_TOOL_NAMES and status != "ERROR" and not is_error:
+            for edit_path in _extract_edit_paths(tool_name, args):
+                norm_ep = _norm_edit_path(edit_path)
+                if norm_ep and not wt.is_handoff_internal(norm_ep):
+                    events.append(("e", norm_ep))
+
+        is_shell = tool_name in SHELL_TOOL_NAMES or tool_name == "mcp_agy-dart_fast_apply_edits"
+        cmds = _extract_cmds(tool_name, args) if is_shell else []
+        if not cmds:
+            return
+
+        out_key = (output_text, status, is_error, default_ok)
+        cached_out = output_cache.get(out_key)
+        if cached_out is None:
+            bg_match = (
+                BG_TASK_START_RE.search(output_text) if "background task" in output_text else None
+            )
+            exit_code = _extract_exit_code(output_text, status=status, is_error=is_error)
+            if exit_code is None and default_ok:
+                exit_code = 1 if is_error else 0
+            cached_out = (
+                exit_code,
+                _summarize_output(output_text),
+                bg_match.group(1) if bg_match else None,
+            )
+            if len(output_cache) < 256:
+                output_cache[out_key] = cached_out
+
+        exit_code, summary, bg_task_id = cached_out
+        for cmd in cmds:
+            cached_cmd = cmd_cache.get(cmd)
+            if cached_cmd is None:
+                redacted = schema.redact_secrets(cmd)
+                cached_cmd = (_shorten(redacted, 260), normalize_cmd(redacted))
+                if len(cmd_cache) < 512:
+                    cmd_cache[cmd] = cached_cmd
+            ev = {
+                "cmd": cached_cmd[0],
+                "norm": cached_cmd[1],
+                "ec": exit_code,
+                "ts": timestamp,
+                "sum": summary,
+            }
+            events.append(("c", ev))
+            if bg_task_id:
+                pending_bg_tasks.setdefault(bg_task_id, []).append(ev)
+
+    def _flush_ag_queue() -> None:
+        while ag_queue:
+            slot = ag_queue.popleft()
+            if slot is not None:
+                _record_tool(slot[0], slot[1], "", slot[2])
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
                 continue
             try:
-                rec = json.loads(s)
-                if isinstance(rec, dict):
-                    records.append(rec)
+                rec = _JSON_DECODE(stripped)
             except json.JSONDecodeError:
                 malformed += 1
+                continue
+            if not isinstance(rec, dict):
+                continue
 
-    user_turns: list[dict[str, Any]] = []
-    compaction_count = 0
-    events: list[dict[str, Any]] = []  # chronological tool events (check | edit)
+            rec_type = str(rec.get("type", ""))
+            timestamp = str(rec.get("created_at") or rec.get("timestamp") or "")
 
-    # Pending tool calls for Claude Code / Codex ID-paired formats & Antigravity bg tasks
-    pending_by_id: dict[str, dict[str, Any]] = {}
-    pending_bg_tasks: dict[str, list[dict[str, Any]]] = {}
-
-    for idx, rec in enumerate(records):
-        rec_type = str(rec.get("type", ""))
-        ts = str(rec.get("created_at") or rec.get("timestamp") or "")
-
-        if rec_type == "CHECKPOINT" or rec.get("isCompactSummary"):
-            compaction_count += 1
-
-        # Antigravity background task completion notification in SYSTEM_MESSAGE
-        if rec_type == "SYSTEM_MESSAGE":
-            scontent = str(rec.get("content", ""))
-            bm = BG_TASK_FINISH_RE.search(scontent)
-            if bm:
-                tid = bm.group(1)
-                linked = pending_bg_tasks.pop(tid, [])
-                if linked:
-                    ec = _extract_exit_code(scontent)
-                    summ = _summarize_output(scontent)
-                    for ev in linked:
-                        ev["exit_code"] = ec
-                        ev["summary"] = summ
-                        if ts:
-                            ev["ts"] = ts
-
-        turn_text = _extract_user_turn(rec)
-        if turn_text:
-            short = _shorten(turn_text, 280)
-            if not user_turns or user_turns[-1]["text"] != short:
-                user_turns.append(
-                    {
-                        "turn": len(user_turns) + 1,
-                        "is_directive": bool(DIRECTIVE_HINT_RE.search(turn_text)),
-                        "text": short,
-                    }
-                )
-
-        # 1. Antigravity PLANNER_RESPONSE -> next N GENERIC records
-        if rec_type == "PLANNER_RESPONSE" and isinstance(rec.get("tool_calls"), list):
-            tcs = rec["tool_calls"]
-            for tc_i, tc in enumerate(tcs):
-                if not isinstance(tc, dict):
+            if ag_queue:
+                if rec_type == "GENERIC":
+                    slot = ag_queue.popleft()
+                    if slot is not None:
+                        _record_tool(
+                            slot[0],
+                            slot[1],
+                            str(rec.get("content") or rec.get("error") or ""),
+                            str(rec.get("created_at") or slot[2]),
+                            status=str(rec.get("status", "")),
+                        )
                     continue
-                tname = str(tc.get("name", ""))
-                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                res_idx = idx + 1 + tc_i
-                res_rec = (
-                    records[res_idx]
-                    if res_idx < len(records) and records[res_idx].get("type") == "GENERIC"
-                    else {}
-                )
-                res_status = str(res_rec.get("status", ""))
-                res_text = str(res_rec.get("content") or res_rec.get("error") or "")
-                res_ts = str(res_rec.get("created_at") or ts)
+                _flush_ag_queue()
 
-                if tname in EDIT_TOOL_NAMES and res_status != "ERROR":
-                    for ep in _extract_edit_paths(tname, args):
-                        norm_ep = _normalize_edit_path(ep, root)
-                        if not wt.is_handoff_internal(norm_ep):
-                            events.append({"kind": "edit", "path": norm_ep, "ts": res_ts})
+            if rec_type == "CHECKPOINT" or rec.get("isCompactSummary"):
+                compactions += 1
 
-                if tname in SHELL_TOOL_NAMES or (
-                    tname == "mcp_agy-dart_fast_apply_edits" and _extract_commands(tname, args)
-                ):
-                    bg_match = BG_TASK_START_RE.search(res_text)
-                    bg_tid = bg_match.group(1) if bg_match else None
-                    for cmd in _extract_commands(tname, args):
-                        ec = _extract_exit_code(res_text, status=res_status)
-                        ev = {
-                            "kind": "check",
-                            "cmd": _shorten(cmd, 260),
-                            "raw_cmd": schema.redact_secrets(cmd),
-                            "exit_code": ec,
-                            "ts": res_ts,
-                            "summary": _summarize_output(res_text),
+            if rec_type == "SYSTEM_MESSAGE":
+                sys_content = str(rec.get("content", ""))
+                bg_done = BG_TASK_FINISH_RE.search(sys_content)
+                if bg_done:
+                    linked = pending_bg_tasks.pop(bg_done.group(1), [])
+                    if linked:
+                        bg_ec = _extract_exit_code(sys_content)
+                        bg_sum = _summarize_output(sys_content)
+                        for ev in linked:
+                            ev["ec"] = bg_ec
+                            ev["sum"] = bg_sum
+                            if timestamp:
+                                ev["ts"] = timestamp
+
+            turn_text = _extract_user_turn(rec, rec_type)
+            if turn_text:
+                short_turn = _shorten(turn_text, 280)
+                if not turns or turns[-1]["text"] != short_turn:
+                    turns.append(
+                        {
+                            "turn": len(turns) + 1,
+                            "is_directive": bool(DIRECTIVE_HINT_RE.search(turn_text)),
+                            "text": short_turn,
                         }
-                        events.append(ev)
-                        if bg_tid:
-                            pending_bg_tasks.setdefault(bg_tid, []).append(ev)
+                    )
 
-        # 2. Claude Code assistant tool_use / user tool_result
-        if rec_type == "assistant" and isinstance(rec.get("message"), dict):
-            content = rec["message"].get("content")
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                        tid = str(blk.get("id", ""))
-                        tname = str(blk.get("name", ""))
-                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                        if tid:
-                            pending_by_id[tid] = {"name": tname, "args": inp, "ts": ts}
-
-        if rec_type == "user" and isinstance(rec.get("message"), dict):
-            content = rec["message"].get("content")
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                        tid = str(blk.get("tool_use_id", ""))
-                        call = pending_by_id.pop(tid, None)
-                        if not call:
-                            continue
-                        tname = call["name"]
-                        args = call["args"]
-                        is_err = bool(blk.get("is_error"))
-                        out_txt = _text_from_content(blk.get("content"))
-                        if tname in EDIT_TOOL_NAMES and not is_err:
-                            for ep in _extract_edit_paths(tname, args):
-                                norm_ep = _normalize_edit_path(ep, root)
-                                if not wt.is_handoff_internal(norm_ep):
-                                    events.append({"kind": "edit", "path": norm_ep, "ts": ts})
-                        if tname in SHELL_TOOL_NAMES:
-                            for cmd in _extract_commands(tname, args):
-                                ec = _extract_exit_code(out_txt, is_error=is_err)
-                                if ec is None:
-                                    ec = 1 if is_err else 0
-                                events.append(
-                                    {
-                                        "kind": "check",
-                                        "cmd": _shorten(cmd, 260),
-                                        "raw_cmd": schema.redact_secrets(cmd),
-                                        "exit_code": ec,
-                                        "ts": ts,
-                                        "summary": _summarize_output(out_txt),
-                                    }
-                                )
-
-        # 3. Codex rollout function_call / function_call_output
-        if rec_type == "response_item" and isinstance(rec.get("payload"), dict):
-            pl = rec["payload"]
-            ptype = pl.get("type")
-            if ptype == "function_call":
-                cid = str(pl.get("call_id", ""))
-                tname = str(pl.get("name", ""))
-                raw_args = pl.get("arguments", "{}")
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                except json.JSONDecodeError:
-                    args = {}
-                if cid:
-                    pending_by_id[cid] = {"name": tname, "args": args, "ts": ts}
-            elif ptype == "function_call_output":
-                cid = str(pl.get("call_id", ""))
-                call = pending_by_id.pop(cid, None)
-                if call:
-                    tname = call["name"]
-                    args = call["args"]
-                    out_txt = str(pl.get("output", ""))
-                    if tname in SHELL_TOOL_NAMES:
-                        for cmd in _extract_commands(tname, args):
-                            ec = _extract_exit_code(out_txt)
-                            events.append(
-                                {
-                                    "kind": "check",
-                                    "cmd": _shorten(cmd, 260),
-                                    "raw_cmd": schema.redact_secrets(cmd),
-                                    "exit_code": ec,
-                                    "ts": ts,
-                                    "summary": _summarize_output(out_txt),
-                                }
+            if rec_type == "PLANNER_RESPONSE" and isinstance(rec.get("tool_calls"), list):
+                for tc in rec["tool_calls"]:
+                    tool_name = str(tc.get("name", "")) if isinstance(tc, dict) else ""
+                    if tool_name in EDIT_TOOL_NAMES or tool_name in SHELL_TOOL_NAMES:
+                        tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        ag_queue.append((tool_name, tc_args, timestamp))
+                    else:
+                        ag_queue.append(None)
+            elif (
+                rec_type in {"assistant", "user"}
+                and isinstance(rec.get("message"), dict)
+                and isinstance(rec["message"].get("content"), list)
+            ):
+                for block in rec["message"]["content"]:
+                    if not isinstance(block, dict):
+                        continue
+                    block_type = block.get("type")
+                    if rec_type == "assistant" and block_type == "tool_use":
+                        tool_id = str(block.get("id", ""))
+                        if tool_id:
+                            inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                            pending_calls[tool_id] = (str(block.get("name", "")), inp, timestamp)
+                    elif rec_type == "user" and block_type == "tool_result":
+                        call = pending_calls.pop(str(block.get("tool_use_id", "")), None)
+                        if call is not None:
+                            _record_tool(
+                                call[0],
+                                call[1],
+                                _extract_text(block.get("content")),
+                                timestamp,
+                                is_error=bool(block.get("is_error")),
+                                default_ok=True,
                             )
+            elif rec_type == "response_item" and isinstance(rec.get("payload"), dict):
+                payload = rec["payload"]
+                payload_type = payload.get("type")
+                if payload_type == "function_call":
+                    call_id = str(payload.get("call_id", ""))
+                    if call_id:
+                        raw_args = payload.get("arguments", "{}")
+                        try:
+                            parsed_args = (
+                                _JSON_DECODE(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                            )
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                        pending_calls[call_id] = (
+                            str(payload.get("name", "")),
+                            parsed_args if isinstance(parsed_args, dict) else {},
+                            timestamp,
+                        )
+                elif payload_type == "function_call_output":
+                    call = pending_calls.pop(str(payload.get("call_id", "")), None)
+                    if call is not None:
+                        _record_tool(call[0], call[1], str(payload.get("output", "")), timestamp)
 
-    # Annotate each check with whether file edits occurred AFTER it!
-    observed_checks: list[dict[str, Any]] = []
-    edited_files_set: list[str] = []
-    seen_edits: set[str] = set()
+    _flush_ag_queue()
 
-    for ev_idx, ev in enumerate(events):
-        if ev["kind"] == "edit":
-            if ev["path"] not in seen_edits:
-                seen_edits.add(ev["path"])
-                edited_files_set.append(ev["path"])
-            continue
+    edited_files = list(dict.fromkeys(val for kind, val in events if kind == "e"))
 
-        # Collect distinct edits occurring strictly after this check
-        after_edits: list[str] = []
-        for later in events[ev_idx + 1 :]:
-            if later["kind"] == "edit" and later["path"] not in after_edits:
-                after_edits.append(later["path"])
+    # O(E + C) reverse pass to attribute post-check file edits in earliest-first order.
+    later_edits_rev: dict[str, None] = {}
+    checks_rev: list[tuple[dict[str, Any], list[str]]] = []
+    for kind, val in reversed(events):
+        if kind == "e":
+            later_edits_rev.pop(val, None)
+            later_edits_rev[val] = None
+        else:
+            after_edits = list(itertools.islice(reversed(later_edits_rev), 10))
+            checks_rev.append((val, after_edits))
 
-        chk_id = f"CHK{len(observed_checks) + 1}"
-        observed_checks.append(
+    observed: list[dict[str, Any]] = []
+    for num, (ev, after_edits) in enumerate(reversed(checks_rev), 1):
+        observed.append(
             {
-                "check_id": chk_id,
+                "check_id": f"CHK{num}",
                 "cmd": ev["cmd"],
-                "normalized_cmd": normalize_cmd(ev["raw_cmd"]),
-                "exit_code": ev["exit_code"],
+                "normalized_cmd": ev["norm"],
+                "exit_code": ev["ec"],
                 "timestamp": ev["ts"],
-                "summary": ev["summary"],
+                "summary": ev["sum"],
                 "edited_after_check": bool(after_edits),
-                "files_edited_after": after_edits[:10],
+                "files_edited_after": after_edits,
             }
         )
 
-    # Pair failures with later fixes (candidate pitfalls!)
-    failures: list[dict[str, Any]] = []
-    for i, chk in enumerate(observed_checks):
-        ec = chk.get("exit_code")
-        if ec is not None and ec != 0:
-            resolved_by = None
-            for later in observed_checks[i + 1 :]:
-                if later.get("exit_code") == 0 and (
-                    later["normalized_cmd"] == chk["normalized_cmd"]
-                    or later["normalized_cmd"].split()[:2] == chk["normalized_cmd"].split()[:2]
-                ):
-                    resolved_by = later["check_id"]
-                    break
-            failures.append(
+    # O(C) reverse pass to pair each failing check with its earliest subsequent passing fix.
+    next_pass_exact: dict[str, tuple[int, str]] = {}
+    next_pass_prefix2: dict[tuple[str, ...], tuple[int, str]] = {}
+    failures_rev: list[dict[str, Any]] = []
+    for idx in range(len(observed) - 1, -1, -1):
+        chk = observed[idx]
+        norm = chk["normalized_cmd"]
+        ec = chk["exit_code"]
+        prefix2 = tuple(norm.split()[:2])
+        if ec == 0:
+            next_pass_exact[norm] = (idx, chk["check_id"])
+            if prefix2:
+                next_pass_prefix2[prefix2] = (idx, chk["check_id"])
+        elif ec is not None:
+            candidates = [
+                cand
+                for cand in (
+                    next_pass_exact.get(norm),
+                    next_pass_prefix2.get(prefix2) if prefix2 else None,
+                )
+                if cand is not None
+            ]
+            best = min(candidates) if candidates else None
+            failures_rev.append(
                 {
                     "check_id": chk["check_id"],
                     "cmd": chk["cmd"],
                     "exit_code": ec,
                     "error_excerpt": chk["summary"],
-                    "resolved_by": resolved_by,
+                    "resolved_by": best[1] if best is not None else None,
                     "timestamp": chk["timestamp"],
                 }
             )
 
-    # Select user turns prioritizing founding + directives + recent within max_user_turns
-    selected_turns = user_turns
-    if len(user_turns) > max_user_turns:
+    selected_turns = turns
+    if len(turns) > max_user_turns:
         head_n = max(4, int(max_user_turns * 0.3))
         tail_n = max(6, int(max_user_turns * 0.4))
-        head = user_turns[:head_n]
-        tail = user_turns[-tail_n:]
-        mid = user_turns[head_n : len(user_turns) - tail_n]
-        mid_directives = [t for t in mid if t["is_directive"]]
-        remain = max(0, max_user_turns - len(head) - len(tail))
-        selected_turns = head + mid_directives[:remain] + tail
+        middle_directives = [
+            t for t in turns[head_n : len(turns) - tail_n] if t["is_directive"]
+        ][: max(0, max_user_turns - head_n - tail_n)]
+        selected_turns = turns[:head_n] + middle_directives + turns[-tail_n:]
 
     return {
         "transcript_harvested": True,
         "transcript_name": path.name,
-        "compaction_count": compaction_count,
+        "compaction_count": compactions,
         "malformed_lines": malformed,
-        "total_user_turns": len(user_turns),
+        "total_user_turns": len(turns),
         "user_directives": selected_turns,
-        "edited_files_observed": edited_files_set,
-        "total_checks_observed": len(observed_checks),
-        "observed_checks": observed_checks[-max_checks:],
-        "all_observed_checks_for_cache": observed_checks,
-        "failure_to_fix_traces": failures[-max_failures:],
+        "edited_files_observed": edited_files,
+        "total_checks_observed": len(observed),
+        "observed_checks": observed[-max_checks:],
+        "all_observed_checks_for_cache": observed,
+        "failure_to_fix_traces": failures_rev[::-1][-max_failures:],
     }
 
 
+def _split_and_cmds(cmd: str) -> list[str] | None:
+    """Split a pure `&&` chain, rejecting pipes, semicolons, background `&`, and unclosed quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    idx = 0
+    length = len(cmd)
+
+    while idx < length:
+        ch = cmd[idx]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and idx + 1 < length:
+                buf.append(cmd[idx : idx + 2])
+                idx += 2
+                continue
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            idx += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == "#" and (idx == 0 or cmd[idx - 1].isspace()):
+            break
+        if ch in ("|", ";", "\n", "\r"):
+            return None
+        if ch == "&":
+            if idx + 1 < length and cmd[idx + 1] == "&":
+                segments.append("".join(buf).strip())
+                buf.clear()
+                idx += 2
+                continue
+            return None
+
+        buf.append(ch)
+        idx += 1
+
+    if quote is not None:
+        return None
+    segments.append("".join(buf).strip())
+    return segments
+
+
+def _cmd_matches_observed(target: str, observed: str) -> bool:
+    if not target or not observed:
+        return False
+    if target == observed:
+        return True
+    target_core = _RUNNER_PREFIX_RE.sub("", target)
+    if len(target_core) >= 4 and _RUNNER_PREFIX_RE.sub("", observed) == target_core:
+        return True
+    segments = _split_and_cmds(observed)
+    if segments is None:
+        return False
+    return any(
+        seg == target or (len(target_core) >= 4 and _RUNNER_PREFIX_RE.sub("", seg) == target_core)
+        for seg in segments
+    )
+
+
 def match_command_in_checks(
-    cmd: str, observed_checks: list[dict[str, Any]]
+    cmd: str,
+    observed_checks: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Match a claimed verification command against the LATEST matching transcript check."""
     target = normalize_cmd(cmd)
     if not target:
         return None
-
-    # Exact normalized match first (latest wins), then substring match (latest wins)
     for chk in reversed(observed_checks):
         if chk.get("normalized_cmd") == target:
             return chk
     for chk in reversed(observed_checks):
-        obs = str(chk.get("normalized_cmd", ""))
-        if obs and (target in obs or obs in target):
+        if _cmd_matches_observed(target, str(chk.get("normalized_cmd", ""))):
             return chk
     return None

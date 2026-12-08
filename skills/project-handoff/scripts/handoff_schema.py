@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Strict typed schema, secret redaction, anti-hallucination & doc-hygiene engine."""
+"""Table-driven typed schema, closed secret engine, anti-hallucination, and doc hygiene."""
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +27,7 @@ HANDOFF_WARN_BYTES = 5_500
 HANDOFF_MAX_BYTES = 9_500
 PROJECT_DOC_WARN_BYTES = 4_500
 PROJECT_DOC_MAX_BYTES = 7_500
+
 MAX_PREREAD_ITEMS = 5
 MAX_MODULES = 25
 MAX_COMMANDS = 12
@@ -58,25 +63,75 @@ PRECONDITION_KINDS = {
     "manual",
 }
 COMMAND_ROLES = {"build", "test", "lint", "verify", "sync", "package", "dev", "other"}
+ROOT_RULE_CANDIDATES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 
-SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?im)(?<![a-z0-9])(api[_-]?key|access[_-]?token|auth[_-]?token|token|"
-    r"password|passwd|cookie|client[_-]?secret|secret|private[_-]?key)\b"
-    r"\s*[:=：]\s*([^\s`\"',}\]]+)"
+_SECRET_KEYS = (
+    r"api[_-]?key|access[_-]?token|auth[_-]?token|token|password|"
+    r"passwd|cookie|client[_-]?secret|secret|private[_-]?key"
 )
-BEARER_RE = re.compile(r"(?im)(\bauthorization\s*:\s*bearer\s+)([^\s`\"',}\]]+)")
+_SECRET_KEY_FULL_RE = re.compile(rf"(?i)^(?:.*[^a-z0-9])?(?:{_SECRET_KEYS})$")
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
-    r"|gh[pousr]_[A-Za-z0-9]{30,}"
-    r"|github_pat_[A-Za-z0-9_]{30,}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|AIza[0-9A-Za-z_-]{35})"
+    r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|"
+    r"github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})"
 )
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+_SECRET_VAL_PATTERN = (
+    r"""(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|`([^`\r\n]+)`|"""
+    r"""(\[redacted(?:-private-key)?\](?=$|[\s,;)}"'`\]!?:：])|"""
+    r"""[$%<{*][^\s,;}\r\n&/=:]*|[^\s,;}\r\n&]+))"""
+)
+BEARER_RE = re.compile(rf"(?im)(\bauthorization\s*:\s*bearer\s+){_SECRET_VAL_PATTERN}")
+SECRET_ASSIGNMENT_RE = re.compile(
+    rf"(?im)(?<![a-z0-9])({_SECRET_KEYS})\b\s*[:=：]\s*{_SECRET_VAL_PATTERN}"
+)
+
+# Exhaustive mapping of all 4 non-ASCII Unicode code points matching (?i)[a-z].
+_UNICODE_CI_TR = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
+_SEC_HINTS = (
+    "key",
+    "token",
+    "passw",
+    "cookie",
+    "secret",
+    "bearer",
+    "akia",
+    "asia",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xox",
+    "aiza",
+)
+_EPH_HINTS = _SEC_HINTS + (
+    "运行中",
+    "仍在运行",
+    "进程",
+    "background",
+    "pid",
+    "<",
+    "todo",
+    "tbd",
+    "fixme",
+    "placeholder",
+    "填写",
+    "待填",
+)
+_TOK_TR = str.maketrans({ch: " " for ch in "`*_~()[]{}<>:：,，.。;；/\\|\"'!?！？-—"})
+_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PROC_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_ENFORCER_LINE_RE = re.compile(r":\d+$")
+
 SECRET_REFERENCE_PREFIXES = ("$", "%", "<", "{", "*")
 SAFE_SECRET_VALUES = {
     "[redacted]",
+    "[redacted-private-key]",
     "<redacted>",
     "redacted",
     "已脱敏",
@@ -104,7 +159,34 @@ RECHECK_FIRST_ACTION_RE = re.compile(
     r"^\s*(?:run\s+)?(?:git\s+status|inspect|resume|核对仓库状态|先检查\s*git\s*status)",
     re.IGNORECASE,
 )
-ROOT_RULE_CANDIDATES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
+
+_ROOT_RULE_CACHE: dict[str, tuple[tuple[tuple[str, int, int, int], ...], list[str], list[str]]] = {}
+_NT_API: Any = None
+_WTS_API: Any = None
+
+_SECTION_RULES: dict[
+    str,
+    tuple[tuple[str, ...], tuple[tuple[str, set[str], str | None], ...]],
+] = {
+    "constraints": (("rule",), (("enforcement", ENFORCEMENT_TYPES, "irreducible"),)),
+    "decisions": (
+        ("choice", "why"),
+        (("scope", SCOPE_TYPES, "task"), ("status", DECISION_STATUSES, "active")),
+    ),
+    "work": (("summary",), (("status", WORK_STATUSES, None),)),
+    "verifications": (
+        ("claim",),
+        (
+            ("status", VERIFICATION_STATUSES, "verified"),
+            ("grounding", GROUNDING_TYPES, "self_reported"),
+        ),
+    ),
+    "pitfalls": (
+        ("symptom", "cause", "avoid"),
+        (("scope", SCOPE_TYPES, "task"), ("enforcement", ENFORCEMENT_TYPES, "irreducible")),
+    ),
+    "open": (("question", "smallest_check"), ()),
+}
 
 
 @dataclass
@@ -117,74 +199,102 @@ class ValidationReport:
         return not self.errors
 
     def exit_code(self, *, strict: bool = False) -> int:
-        if self.errors:
-            return 1
-        if strict and self.warnings:
-            return 1
-        return 0
+        return 1 if (self.errors or (strict and self.warnings)) else 0
 
 
 def use_utf8_output() -> None:
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if hasattr(stream, "reconfigure") and getattr(stream, "encoding", "").lower() != "utf-8":
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def safe_int(value: Any, default: int = 0) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _looks_like_secret(raw: str) -> bool:
-    value = raw.strip("'\".,;，。；")
-    if value.casefold() in SAFE_SECRET_VALUES or value.startswith(SECRET_REFERENCE_PREFIXES):
+    cleaned = raw.strip("'\"`.,;!?：:，。；！？")
+    if cleaned.casefold() in SAFE_SECRET_VALUES:
         return False
-    return len(value) >= 6 and bool(re.search(r"[A-Za-z0-9]", value))
+    if cleaned.startswith(SECRET_REFERENCE_PREFIXES):
+        return False
+    return len(cleaned) >= 6 and bool(_ALNUM_RE.search(cleaned))
+
+
+def _has_hint(text: str, hints: tuple[str, ...]) -> bool:
+    lowered = text.lower() if text.isascii() else text.translate(_UNICODE_CI_TR).lower()
+    return any(hint in lowered for hint in hints)
+
+
+def _value_group_idx(match: re.Match[str]) -> int:
+    for group_idx in (2, 3, 4, 5):
+        if match.group(group_idx) is not None:
+            return group_idx
+    return 5
 
 
 def redact_secrets(text: str) -> str:
+    if not text or not _has_hint(text, _SEC_HINTS):
+        return text
     text = PRIVATE_KEY_RE.sub("[redacted-private-key]", text)
+
+    def _replace_match(match: re.Match[str]) -> str:
+        gi = _value_group_idx(match)
+        if not _looks_like_secret(match.group(gi)):
+            return match.group(0)
+        start0 = match.start(0)
+        return (
+            match.group(0)[: match.start(gi) - start0]
+            + "[redacted]"
+            + match.group(0)[match.end(gi) - start0 :]
+        )
+
+    text = BEARER_RE.sub(_replace_match, text)
+    text = SECRET_ASSIGNMENT_RE.sub(_replace_match, text)
     text = AWS_KEY_RE.sub("[redacted]", text)
-    text = TOKEN_RE.sub("[redacted]", text)
-
-    def _rep_bearer(m: re.Match[str]) -> str:
-        return f"{m.group(1)}[redacted]" if _looks_like_secret(m.group(2)) else m.group(0)
-
-    def _rep_assign(m: re.Match[str]) -> str:
-        if _looks_like_secret(m.group(2)):
-            full = m.group(0)
-            val = m.group(2)
-            idx = full.rfind(val)
-            return full[:idx] + "[redacted]"
-        return m.group(0)
-
-    text = BEARER_RE.sub(_rep_bearer, text)
-    text = SECRET_ASSIGNMENT_RE.sub(_rep_assign, text)
-    return text
+    return TOKEN_RE.sub("[redacted]", text)
 
 
 def find_secrets(text: str) -> list[str]:
-    hits: list[str] = []
-    if AWS_KEY_RE.search(text):
-        hits.append("possible AWS access key")
-    if PRIVATE_KEY_RE.search(text):
-        hits.append("private-key material")
-    if TOKEN_RE.search(text):
-        hits.append("possible API token")
-    for m in SECRET_ASSIGNMENT_RE.finditer(text):
-        if _looks_like_secret(m.group(2)):
-            hits.append(f"possible secret assignment for {m.group(1)!r}")
-    for m in BEARER_RE.finditer(text):
-        if _looks_like_secret(m.group(2)):
-            hits.append("possible bearer token")
-    return sorted(set(hits))
+    if not text or not _has_hint(text, _SEC_HINTS):
+        return []
+    hits: set[str] = set()
+    for pattern, label in (
+        (AWS_KEY_RE, "possible AWS access key"),
+        (PRIVATE_KEY_RE, "private-key material"),
+        (TOKEN_RE, "possible API token"),
+    ):
+        if pattern.search(text):
+            hits.add(label)
+
+    for match in SECRET_ASSIGNMENT_RE.finditer(text):
+        if _looks_like_secret(match.group(_value_group_idx(match))):
+            hits.add(f"possible secret assignment for {match.group(1)!r}")
+
+    for match in BEARER_RE.finditer(text):
+        if _looks_like_secret(match.group(_value_group_idx(match))):
+            hits.add("possible bearer token")
+            break
+
+    return sorted(hits)
 
 
 def parse_iso_timestamp(ts: str) -> datetime | None:
     if not ts or not isinstance(ts, str):
         return None
     try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        normalized = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+        dt = datetime.fromisoformat(normalized)
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        return None
-    return dt
+    return dt if dt.tzinfo is not None else None
 
 
 def now_iso() -> str:
@@ -195,69 +305,84 @@ def serialize_compact(obj: dict[str, Any]) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
 
 
-def _walk_strings(obj: Any, path: str = "") -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    if isinstance(obj, str):
-        out.append((path, obj))
-    elif isinstance(obj, list):
-        for i, item in enumerate(obj):
-            out.extend(_walk_strings(item, f"{path}[{i}]"))
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            nxt = f"{path}.{k}" if path else str(k)
-            out.extend(_walk_strings(v, nxt))
-    return out
+def extract_enforcer_path(enforced_by: str) -> str:
+    return _ENFORCER_LINE_RE.sub("", enforced_by.split("#", 1)[0].strip())
+
+
+def root_rule_files(root: Path) -> list[str]:
+    return [name for name in ROOT_RULE_CANDIDATES if (root / name).is_file()]
 
 
 def _normalize_tokens(text: str) -> set[str]:
-    cleaned = re.sub(r"[`*_~()\[\]{}<>:：,，.。;；/\\|\"'!?！？\-—]+", " ", text.casefold())
+    if text.isascii():
+        return {word for word in text.lower().translate(_TOK_TR).split() if len(word) >= 3}
     tokens: set[str] = set()
-    for chunk in cleaned.split():
+    for chunk in text.casefold().translate(_TOK_TR).split():
         if len(chunk) >= 3 and chunk.isascii():
             tokens.add(chunk)
         else:
-            # CJK 2-grams for lightweight overlap detection
-            cjk = re.findall(r"[\u4e00-\u9fff]+", chunk)
-            for run in cjk:
-                if len(run) == 1:
-                    continue
-                for i in range(len(run) - 1):
-                    tokens.add(run[i : i + 2])
+            for run in _CJK_RE.findall(chunk):
+                if len(run) > 1:
+                    tokens.update(run[i : i + 2] for i in range(len(run) - 1))
     return tokens
 
 
+@functools.lru_cache(maxsize=16)
+def _root_index(lines: tuple[str, ...]) -> dict[str, list[int]]:
+    inverted: dict[str, list[int]] = {}
+    for idx, line in enumerate(lines):
+        for tok in _normalize_tokens(line):
+            inverted.setdefault(tok, []).append(idx)
+    return inverted
+
+
 def load_root_rule_lines(root: Path) -> tuple[list[str], list[str]]:
-    found_files: list[str] = []
-    lines: list[str] = []
+    sig_items: list[tuple[str, int, int, int]] = []
+    found: list[str] = []
     for name in ROOT_RULE_CANDIDATES:
-        p = root / name
-        if p.is_file():
-            found_files.append(name)
-            try:
-                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                    stripped = line.strip()
-                    if len(stripped) >= 8:
-                        lines.append(stripped)
-            except OSError:
-                pass
-    return found_files, lines
+        try:
+            st = (root / name).stat()
+            if stat.S_ISREG(st.st_mode):
+                found.append(name)
+                sig_items.append((name, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            pass
+
+    cache_key = str(root)
+    sig = tuple(sig_items)
+    cached = _ROOT_RULE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return list(cached[1]), list(cached[2])
+
+    t0 = time.time_ns()
+    lines: list[str] = []
+    for name in found:
+        content = (root / name).read_text(encoding="utf-8", errors="replace")
+        for line in content.splitlines():
+            stripped = line.strip()
+            if len(stripped) >= 8:
+                lines.append(stripped)
+
+    if all(mtime_ns < t0 - 50_000_000 for _, mtime_ns, _, _ in sig):
+        if len(_ROOT_RULE_CACHE) > 16:
+            _ROOT_RULE_CACHE.clear()
+        _ROOT_RULE_CACHE[cache_key] = (sig, found, lines)
+    return list(found), list(lines)
 
 
 def rule_duplicates_root(rule_text: str, root_lines: list[str]) -> bool:
-    """Return True if rule_text substantially repeats a line already in AGENTS.md/CLAUDE.md."""
     if not root_lines:
         return False
-    rule_toks = _normalize_tokens(rule_text)
-    if len(rule_toks) < 4:
+    rule_tokens = _normalize_tokens(rule_text)
+    if len(rule_tokens) < 4:
         return False
-    for line in root_lines:
-        line_toks = _normalize_tokens(line)
-        if not line_toks:
-            continue
-        overlap = len(rule_toks & line_toks) / len(rule_toks)
-        if overlap >= 0.72:
-            return True
-    return False
+    inv = _root_index(tuple(root_lines))
+    counts: dict[int, int] = {}
+    for tok in rule_tokens:
+        for line_idx in inv.get(tok, ()):
+            counts[line_idx] = counts.get(line_idx, 0) + 1
+    total = len(rule_tokens)
+    return any(count / total >= 0.72 for count in counts.values())
 
 
 def check_watched_freshness(
@@ -265,194 +390,327 @@ def check_watched_freshness(
     verification: dict[str, Any],
     *,
     current_worktree_digest: str | None = None,
+    current_files: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, list[str]]:
-    """Return (freshness, changed_reasons) for a verification item."""
-    if verification.get("status") != "verified":
-        return verification.get("status", "pending"), []
+    if not isinstance(verification, dict) or verification.get("status") != "verified":
+        status = str(verification.get("status", "pending")) if isinstance(verification, dict) else "pending"
+        return status, []
 
     reasons: list[str] = []
-    watched_hashes: dict[str, str] = verification.get("watched_hashes") or {}
+    watched_hashes = verification.get("watched_hashes")
+    if not isinstance(watched_hashes, dict):
+        watched_hashes = {}
     checked_dt = parse_iso_timestamp(str(verification.get("checked_at", "")))
 
-    for rel, expected_digest in watched_hashes.items():
+    for rel, expected in watched_hashes.items():
         if rel == "__worktree__":
             if (
                 current_worktree_digest
-                and expected_digest not in {"", wt.NO_GIT}
-                and current_worktree_digest != expected_digest
+                and expected not in {"", wt.NO_GIT}
+                and current_worktree_digest != expected
             ):
                 reasons.append("worktree_digest changed since verification")
             continue
-        resolved, err = wt.safe_resolve_child(root, rel)
-        if err or resolved is None:
-            reasons.append(f"{rel}: invalid path")
-            continue
-        fp = wt.file_fingerprint(resolved)
-        if fp.get("digest") != expected_digest:
+
+        fp = current_files.get(str(rel)) if current_files else None
+        if fp is None:
+            resolved, err = wt.safe_resolve_child(root, str(rel))
+            if err or resolved is None:
+                reasons.append(f"{rel}: invalid path")
+                continue
+            fp = wt.file_fingerprint(resolved)
+
+        if fp.get("digest") != expected:
             reasons.append(f"{rel}: content changed ({fp.get('kind')})")
-        elif checked_dt is not None and fp.get("mtime_ns"):
-            mtime_sec = fp["mtime_ns"] / 1_000_000_000.0
-            if mtime_sec > checked_dt.timestamp() + STALE_CLOCK_TOLERANCE_SEC:
-                reasons.append(f"{rel}: modified after checked_at")
+        elif (
+            checked_dt is not None
+            and fp.get("mtime_ns")
+            and fp["mtime_ns"] / 1e9 > checked_dt.timestamp() + STALE_CLOCK_TOLERANCE_SEC
+        ):
+            reasons.append(f"{rel}: modified after checked_at")
 
     if verification.get("edited_after_check"):
-        after = verification.get("files_edited_after") or []
-        reasons.append(
-            "transcript recorded edits after check: " + ", ".join(after[:5])
-            if after
-            else "transcript recorded edits after check"
-        )
+        after_raw = verification.get("files_edited_after")
+        after_list = [str(x) for x in after_raw[:5]] if isinstance(after_raw, list) else []
+        if after_list:
+            reasons.append("transcript recorded edits after check: " + ", ".join(after_list))
+        else:
+            reasons.append("transcript recorded edits after check")
 
-    if reasons:
-        return "stale", reasons
-    return "valid", []
+    return ("stale", reasons) if reasons else ("valid", [])
 
 
-def evaluate_precondition(root: Path, probe: dict[str, Any]) -> dict[str, Any]:
-    """Safely evaluate a structured read-only precondition without shell interpolation."""
+def _list_running_processes() -> set[str] | None:
+    """List running process image names using native OS APIs without spawning subprocesses."""
+    global _NT_API, _WTS_API
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        if sys.maxsize > 2**32:
+            try:
+                if _NT_API is None:
+                    _NT_API = [
+                        ctypes.windll.ntdll.NtQuerySystemInformation,
+                        (ctypes.c_byte * (1024 * 1024))(),
+                    ]
+                query_fn, buf = _NT_API[0], _NT_API[1]
+                ret_len = wintypes.ULONG(0)
+                for _ in range(4):
+                    rc = query_fn(5, buf, len(buf), ctypes.byref(ret_len))
+                    if rc == 0:
+                        raw = memoryview(buf)
+                        names: set[str] = set()
+                        offset = 0
+                        unpack = struct.unpack_from
+                        while True:
+                            next_off, name_bytes, name_ptr = unpack("<I52xH6xQ", raw, offset)
+                            if name_bytes and name_ptr:
+                                names.add(ctypes.wstring_at(name_ptr, name_bytes // 2).lower())
+                            if not next_off:
+                                return names
+                            offset += next_off
+                    if rc != -1073741820:
+                        break
+                    buf = _NT_API[1] = (ctypes.c_byte * (ret_len.value + 65536))()
+            except OSError:
+                pass
+
+        if _WTS_API is None:
+            class _WtsProcessInfo(ctypes.Structure):
+                _fields_ = [
+                    ("session_id", wintypes.DWORD),
+                    ("process_id", wintypes.DWORD),
+                    ("process_name", wintypes.LPWSTR),
+                    ("user_sid", ctypes.c_void_p),
+                ]
+
+            wts = ctypes.windll.wtsapi32
+            wts.WTSEnumerateProcessesW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.POINTER(ctypes.POINTER(_WtsProcessInfo)),
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+            _WTS_API = (wts, _WtsProcessInfo)
+
+        wts, proc_struct = _WTS_API
+        ptr = ctypes.POINTER(proc_struct)()
+        count = wintypes.DWORD(0)
+        if not wts.WTSEnumerateProcessesW(0, 0, 1, ctypes.byref(ptr), ctypes.byref(count)):
+            return None
+        try:
+            return {ptr[i].process_name.lower() for i in range(count.value) if ptr[i].process_name}
+        finally:
+            wts.WTSFreeMemory(ptr)
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            procs: set[str] = set()
+            with os.scandir(proc_root) as it:
+                for entry in it:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        comm = (proc_root / entry.name / "comm").read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()
+                        procs.add(comm)
+                    except OSError:
+                        continue
+            return procs
+        except OSError:
+            return None
+    return None
+
+
+def evaluate_precondition(
+    root: Path,
+    probe: dict[str, Any],
+    *,
+    current_worktree: dict[str, Any] | None = None,
+    process_snapshot: set[str] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(probe, dict):
+        return {
+            "kind": "invalid",
+            "target": "",
+            "desc": "",
+            "passed": False,
+            "detail": "precondition must be an object",
+        }
+
     kind = str(probe.get("kind", "manual"))
     target = str(probe.get("target", "")).strip()
     desc = str(probe.get("desc", "")).strip()
-    out: dict[str, Any] = {
-        "kind": kind,
-        "target": target,
-        "desc": desc,
-        "passed": None,
-        "detail": "",
-    }
+
+    def _result(passed: bool | None, detail: str) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "target": target,
+            "desc": desc,
+            "passed": passed,
+            "detail": detail,
+        }
 
     if kind == "manual":
-        out["detail"] = "manual check required"
-        return out
+        return _result(None, "manual check required")
 
     if kind in {"file_exists", "path_absent", "text_contains", "file_mtime_tail", "git_clean_path"}:
         resolved, err = wt.safe_resolve_child(root, target)
         if err or resolved is None:
-            out["passed"] = False
-            out["detail"] = err or "invalid target path"
-            return out
+            return _result(False, err or "invalid target path")
 
         if kind == "file_exists":
             ok = resolved.exists()
-            out["passed"] = ok
-            out["detail"] = "exists" if ok else "missing"
-            return out
+            return _result(ok, "exists" if ok else "missing")
 
         if kind == "path_absent":
-            ok = not resolved.exists()
-            out["passed"] = ok
-            if ok:
-                out["detail"] = "absent"
-            elif resolved.is_file() and resolved.stat().st_size <= 512:
-                snippet = redact_secrets(
-                    resolved.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")
-                )[:120]
-                out["detail"] = f"still exists ({resolved.stat().st_size}B: {snippet})"
-            else:
-                out["detail"] = "still exists"
-            return out
+            if not resolved.exists():
+                return _result(True, "absent")
+            detail = "still exists"
+            try:
+                if resolved.is_file():
+                    size = resolved.stat().st_size
+                    if size <= 512:
+                        snippet = resolved.read_text(encoding="utf-8", errors="replace").strip()
+                        snippet = redact_secrets(snippet.replace("\n", " | "))[:120]
+                        detail = f"still exists ({size}B: {snippet})"
+            except OSError:
+                pass
+            return _result(False, detail)
 
         if kind == "text_contains":
             pattern = str(probe.get("pattern", ""))
+            if not pattern:
+                return _result(False, "empty pattern")
             if not resolved.is_file():
-                out["passed"] = False
-                out["detail"] = "file missing"
-                return out
-            text = resolved.read_text(encoding="utf-8", errors="replace")[: 1024 * 1024]
-            ok = pattern in text
-            out["passed"] = ok
-            out["detail"] = f"pattern {'found' if ok else 'not found'}"
-            return out
+                return _result(False, "file missing")
+            with open(resolved, "rb") as fh:
+                found = pattern in fh.read(1024 * 1024).decode("utf-8", "replace")
+            return _result(found, f"pattern {'found' if found else 'not found'}")
 
         if kind == "file_mtime_tail":
             if not resolved.is_file():
-                out["passed"] = False
-                out["detail"] = "artifact not landed yet (missing)"
-                return out
+                return _result(False, "artifact missing")
             st = resolved.stat()
-            mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).astimezone().isoformat(
-                timespec="seconds"
+            mtime_iso = (
+                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                .astimezone()
+                .isoformat(timespec="seconds")
             )
-            lines = [
-                ln.strip()
-                for ln in resolved.read_text(encoding="utf-8", errors="replace").splitlines()
-                if ln.strip()
-            ]
-            tail = redact_secrets(" | ".join(lines[-2:]))[:240] if lines else "<empty>"
-            out["passed"] = True
-            out["detail"] = f"size={st.st_size}B mtime={mtime} tail={tail}"
-            return out
+            with open(resolved, "rb") as fh:
+                if st.st_size > 8192:
+                    fh.seek(st.st_size - 8192)
+                tail_chunk = fh.read(8192).decode("utf-8", "replace")
+            tail_lines = [line.strip() for line in tail_chunk.splitlines() if line.strip()]
+            tail_preview = redact_secrets(" | ".join(tail_lines[-2:]))[:240] if tail_lines else "<empty>"
+            return _result(True, f"size={st.st_size}B mtime={mtime_iso} tail={tail_preview}")
 
-        if kind == "git_clean_path":
-            proc = wt.git_run(root, "status", "--porcelain", "--", wt.norm_rel(target))
-            if proc.returncode != 0:
-                out["passed"] = False
-                out["detail"] = "git status failed"
-                return out
-            clean = not proc.stdout.strip()
-            out["passed"] = clean
-            out["detail"] = "clean" if clean else "modified/untracked"
-            return out
+        norm_target = wt.norm_rel(target)
+        if current_worktree is not None:
+            if not current_worktree.get("is_git"):
+                return _result(False, "git status failed")
+            dirty = current_worktree.get("status_entries") or {}
+            if norm_target == ".":
+                clean = not dirty
+            else:
+                clean = norm_target not in dirty and not any(
+                    entry.startswith(norm_target + "/") or norm_target.startswith(entry + "/")
+                    for entry in dirty
+                )
+            return _result(clean, "clean" if clean else "modified/untracked")
+
+        proc = wt.git_run(root, "status", "--porcelain", "--", norm_target)
+        if proc.returncode != 0:
+            return _result(False, "git status failed")
+        clean = not proc.stdout.strip()
+        return _result(clean, "clean" if clean else "modified/untracked")
 
     if kind == "env_set":
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", target):
-            out["passed"] = False
-            out["detail"] = "invalid env var name"
-            return out
-        ok = bool(os.environ.get(target))
-        out["passed"] = ok
-        out["detail"] = "set" if ok else "unset"
-        return out
+        if not _ENV_NAME_RE.fullmatch(target):
+            return _result(False, "invalid env var name")
+        is_set = bool(os.environ.get(target))
+        return _result(is_set, "set" if is_set else "unset")
 
     if kind == "process_absent":
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", target):
-            out["passed"] = False
-            out["detail"] = "invalid process name"
-            return out
-        try:
+        if not _PROC_NAME_RE.fullmatch(target):
+            return _result(False, "invalid process name")
+        snap = process_snapshot if process_snapshot is not None else _list_running_processes()
+        if snap is not None:
             if os.name == "nt":
-                exe = target if target.lower().endswith(".exe") else f"{target}.exe"
-                proc = subprocess.run(
-                    ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                running = exe.lower() in proc.stdout.lower()
+                lookup = (target if target.lower().endswith(".exe") else f"{target}.exe").lower()
             else:
-                proc = subprocess.run(
-                    ["pgrep", "-x", target],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                running = proc.returncode == 0
-            out["passed"] = not running
-            out["detail"] = "not running" if not running else f"process {target} is running"
+                lookup = target
+            running = lookup in snap
+            return _result(not running, "not running" if not running else f"process {target} is running")
+        try:
+            running = (
+                subprocess.run(
+                    ["pgrep", "-x", target], capture_output=True, text=True, check=False
+                ).returncode
+                == 0
+            )
+            return _result(not running, "not running" if not running else f"process {target} is running")
         except FileNotFoundError:
-            proc_root = Path("/proc")
-            if proc_root.is_dir():
-                running = False
-                for entry in proc_root.iterdir():
-                    if entry.name.isdigit():
-                        try:
-                            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() == target:
-                                running = True
-                                break
-                        except OSError:
-                            pass
-                out["passed"] = not running
-                out["detail"] = "not running" if not running else f"process {target} is running"
-            else:
-                out["passed"] = None
-                out["detail"] = "process listing tool unavailable"
-        return out
+            return _result(None, "process listing tool unavailable")
 
-    out["passed"] = False
-    out["detail"] = f"unsupported precondition kind: {kind}"
-    return out
+    return _result(False, f"unsupported precondition kind: {kind}")
+
+
+def _scan_strings(
+    obj: Any,
+    report: ValidationReport,
+    *,
+    eph: bool,
+    raw_text: str | None = None,
+) -> None:
+    if raw_text is not None and not _has_hint(raw_text, _EPH_HINTS if eph else _SEC_HINTS):
+        return
+    seen: set[str] = set()
+    prefix = "secret detected: " if eph else "secret detected in project-doc: "
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, str):
+            for hit in find_secrets(node):
+                if hit not in seen:
+                    seen.add(hit)
+                    report.errors.append(prefix + hit)
+            if eph:
+                if PLACEHOLDER_VALUE_RE.match(node):
+                    report.errors.append(f"unresolved placeholder at {path}: {node!r}")
+                if EPHEMERAL_STATE_RE.search(node) and not path.startswith(("pitfalls", "open")):
+                    report.errors.append(f"ephemeral live-process state forbidden at {path}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+        elif isinstance(node, dict):
+            for key, val in node.items():
+                key_str = str(key)
+                if isinstance(val, str) and _SECRET_KEY_FULL_RE.match(key_str) and _looks_like_secret(val):
+                    hit = f"possible secret assignment for {key_str!r}"
+                    if hit not in seen:
+                        seen.add(hit)
+                        report.errors.append(prefix + hit)
+                _walk(val, f"{path}.{key_str}" if path else key_str)
+
+    _walk(obj, "")
+
+
+def _check_budget(
+    report: ValidationReport,
+    byte_len: int,
+    warn_bytes: int,
+    max_bytes: int,
+    name: str,
+) -> None:
+    if byte_len > max_bytes:
+        report.errors.append(f"{name} is {byte_len} bytes (hard limit {max_bytes} B)")
+    elif byte_len > warn_bytes:
+        report.warnings.append(f"{name} is {byte_len} bytes (target <= {warn_bytes} B)")
 
 
 def validate_handoff(
@@ -462,16 +720,29 @@ def validate_handoff(
     evidence_cache: dict[str, Any] | None = None,
     deleted_paths: set[str] | None = None,
     current_worktree_digest: str | None = None,
+    current_files: dict[str, dict[str, Any]] | None = None,
+    serialized_bytes: int | None = None,
+    serialized_text: str | None = None,
+    preread_infos: dict[int, dict[str, Any]] | None = None,
+    freshness_map: dict[str, tuple[str, list[str]]] | None = None,
+    root_lines: list[str] | None = None,
 ) -> ValidationReport:
-    """Strictly validate handoff.json structure, grounding, references, secrets, and size."""
     report = ValidationReport()
-    deleted_set = deleted_paths or set()
+    del_set = deleted_paths or set()
+    add_err = report.errors.append
+    add_warn = report.warnings.append
 
     if not isinstance(doc, dict):
-        report.errors.append("handoff document must be a JSON object")
+        add_err("handoff must be an object")
         return report
 
-    required_top = (
+    if serialized_text is None and serialized_bytes is None:
+        try:
+            serialized_text = serialize_compact(doc)
+        except TypeError:
+            pass
+
+    for req_key in (
         "meta",
         "goal",
         "constraints",
@@ -481,426 +752,306 @@ def validate_handoff(
         "pitfalls",
         "open",
         "next",
-    )
-    for key in required_top:
-        if key not in doc:
-            report.errors.append(f"missing top-level key: {key!r}")
+    ):
+        if req_key not in doc:
+            add_err(f"missing key: {req_key!r}")
 
-    # Meta checks
     meta = doc.get("meta")
     if isinstance(meta, dict):
         if meta.get("schema") != HANDOFF_SCHEMA_VERSION:
-            report.errors.append(
-                f"meta.schema must be {HANDOFF_SCHEMA_VERSION}, got {meta.get('schema')!r}"
-            )
+            add_err(f"meta.schema must be {HANDOFF_SCHEMA_VERSION}")
         if not parse_iso_timestamp(str(meta.get("updated_at", ""))):
-            report.errors.append("meta.updated_at must be an ISO-8601 timestamp with timezone")
+            add_err("meta.updated_at invalid ISO-8601")
         scope = str(meta.get("session_scope", "")).strip()
-        if not scope:
-            report.errors.append("meta.session_scope must not be empty")
-        elif len(scope) > 300:
-            report.errors.append("meta.session_scope must be <= 300 chars")
-        elif "\n" in scope or "\r" in scope:
-            report.errors.append("meta.session_scope must be single-line")
-        for k in ("head_sha", "branch", "working_tree_state"):
-            if not str(meta.get(k, "")).strip():
-                report.errors.append(f"meta.{k} must not be empty")
+        if not scope or len(scope) > 300 or "\n" in scope or "\r" in scope:
+            add_err("meta.session_scope must be single-line <= 300 chars")
+        for key in ("head_sha", "branch", "working_tree_state"):
+            if not str(meta.get(key, "")).strip():
+                add_err(f"meta.{key} empty")
     else:
-        report.errors.append("meta must be an object")
+        add_err("meta must be an object")
 
-    # Goal checks
     goal = doc.get("goal")
     if isinstance(goal, dict):
-        if not str(goal.get("objective", "")).strip():
-            report.errors.append("goal.objective must not be empty")
-        if not str(goal.get("phase", "")).strip():
-            report.errors.append("goal.phase must not be empty")
+        for key in ("objective", "phase"):
+            if not str(goal.get(key, "")).strip():
+                add_err(f"goal.{key} empty")
     else:
-        report.errors.append("goal must be an object")
+        add_err("goal must be an object")
 
-    # Global string scans: secrets, placeholders, ephemeral state
-    raw_serialized = serialize_compact(doc)
-    for hit in find_secrets(raw_serialized):
-        report.errors.append(f"secret detected: {hit}")
+    _scan_strings(doc, report, eph=True, raw_text=serialized_text)
 
-    for path, val in _walk_strings(doc):
-        if PLACEHOLDER_VALUE_RE.match(val):
-            report.errors.append(f"unresolved placeholder at {path}: {val!r}")
-        if EPHEMERAL_STATE_RE.search(val):
-            # Allow only inside pitfalls (recording past failure) or open questions
-            if not (path.startswith("pitfalls") or path.startswith("open")):
-                report.errors.append(
-                    f"ephemeral live-process state forbidden at {path}; "
-                    "use next.preconditions with kind='file_mtime_tail' or open[] instead"
-                )
+    rlines = root_lines if root_lines is not None else load_root_rule_lines(root)[1]
+    parsed: dict[str, list[dict[str, Any]]] = {}
 
-    # Helper for unique ID lists
-    def _check_id_list(key: str) -> list[dict[str, Any]]:
-        items = doc.get(key)
+    for sec, (required_fields, enum_checks) in _SECTION_RULES.items():
+        items = doc.get(sec)
         if not isinstance(items, list):
-            report.errors.append(f"{key} must be a list")
-            return []
+            add_err(f"{sec} must be a list")
+            parsed[sec] = []
+            continue
         ids: list[str] = []
         valid_items: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
-                report.errors.append(f"{key}[{idx}] must be an object")
+                add_err(f"{sec}[{idx}] must be an object")
                 continue
             item_id = str(item.get("id", "")).strip()
-            if not item_id:
-                report.errors.append(f"{key}[{idx}].id must not be empty")
-            else:
+            if item_id:
                 ids.append(item_id)
+            else:
+                add_err(f"{sec}[{idx}].id empty")
+            label = item_id or "?"
+            for field_name in required_fields:
+                if not str(item.get(field_name, "")).strip():
+                    add_err(f"{sec}[{label}].{field_name} empty")
+            for enum_key, allowed, default_val in enum_checks:
+                val = item.get(enum_key, default_val) if default_val is not None else item.get(enum_key)
+                if val not in allowed:
+                    add_err(f"{sec}[{label}].{enum_key} invalid: {val!r}")
             valid_items.append(item)
-        dups = [k for k, c in Counter(ids).items() if c > 1]
+
+        dups = [item_id for item_id, cnt in Counter(ids).items() if cnt > 1]
         if dups:
-            report.errors.append(f"duplicate IDs in {key}: {', '.join(dups)}")
-        return valid_items
+            add_err(f"duplicate IDs in {sec}: {', '.join(dups)}")
+        parsed[sec] = valid_items
 
-    _, root_lines = load_root_rule_lines(root)
-
-    # Constraints
-    constraints = _check_id_list("constraints")
-    for item in constraints:
+    for item in parsed["constraints"]:
         cid = item.get("id", "?")
         rule = str(item.get("rule", "")).strip()
-        if not rule:
-            report.errors.append(f"constraints[{cid}].rule must not be empty")
-        enf = item.get("enforcement", "irreducible")
-        if enf not in ENFORCEMENT_TYPES:
-            report.errors.append(f"constraints[{cid}].enforcement invalid: {enf!r}")
-        if rule and rule_duplicates_root(rule, root_lines) and not item.get("allow_root_overlap"):
-            report.warnings.append(
-                f"constraints[{cid}] duplicates root AGENTS.md/CLAUDE.md; drop it to save tokens"
-            )
-        if item.get("carry_count", 0) >= 3 and not item.get("long_running"):
-            report.warnings.append(
-                f"constraints[{cid}] survived {item.get('carry_count')} handoffs; "
-                "graduate to code lint/test or AGENTS.md"
-            )
+        cc = safe_int(item.get("carry_count", 0))
+        if rule and rule_duplicates_root(rule, rlines) and not item.get("allow_root_overlap"):
+            add_warn(f"constraints[{cid}] duplicates root AGENTS.md/CLAUDE.md")
+        if cc >= 3 and not item.get("long_running"):
+            add_warn(f"constraints[{cid}] survived {cc} handoffs; graduate to code/AGENTS.md")
 
-    # Decisions
-    decisions = _check_id_list("decisions")
-    for item in decisions:
-        did = item.get("id", "?")
-        if not str(item.get("choice", "")).strip():
-            report.errors.append(f"decisions[{did}].choice must not be empty")
-        if not str(item.get("why", "")).strip():
-            report.errors.append(f"decisions[{did}].why must not be empty")
-        if item.get("scope", "task") not in SCOPE_TYPES:
-            report.errors.append(f"decisions[{did}].scope invalid: {item.get('scope')!r}")
-        if item.get("status", "active") not in DECISION_STATUSES:
-            report.errors.append(f"decisions[{did}].status invalid: {item.get('status')!r}")
-        apaths = item.get("affected_paths") or []
-        if not isinstance(apaths, list):
-            report.errors.append(f"decisions[{did}].affected_paths must be a list")
-        else:
-            for p in apaths:
-                norm = wt.norm_rel(str(p))
-                resolved, err = wt.safe_resolve_child(root, norm)
+    for sec, field_name, fatal in (("decisions", "affected_paths", False), ("work", "files", True)):
+        for item in parsed[sec]:
+            iid = item.get("id", "?")
+            paths = item.get(field_name)
+            if paths is not None and not isinstance(paths, list):
+                add_err(f"{sec}[{iid}].{field_name} must be a list")
+                continue
+            for raw_p in paths or ():
+                res, err = wt.safe_resolve_child(root, str(raw_p))
                 if err:
-                    report.errors.append(f"decisions[{did}].affected_paths invalid: {err}")
-                elif resolved is not None and not resolved.exists() and norm not in deleted_set:
-                    report.warnings.append(
-                        f"decisions[{did}] references missing path: {norm}"
-                    )
+                    add_err(f"{sec}[{iid}].{field_name} invalid: {err}")
+                elif res is not None and not res.exists() and wt.norm_rel(str(raw_p)) not in del_set:
+                    msg = f"{sec}[{iid}].{field_name} non-existent path: {wt.norm_rel(str(raw_p))}"
+                    (add_err if fatal else add_warn)(msg)
 
-    # Work
-    work_items = _check_id_list("work")
-    has_work_verified = False
-    for item in work_items:
-        wid = item.get("id", "?")
-        if not str(item.get("summary", "")).strip():
-            report.errors.append(f"work[{wid}].summary must not be empty")
-        st = item.get("status")
-        if st not in WORK_STATUSES:
-            report.errors.append(f"work[{wid}].status invalid: {st!r} (expected {sorted(WORK_STATUSES)})")
-        if st == "verified":
-            has_work_verified = True
-        files = item.get("files") or []
-        if not isinstance(files, list):
-            report.errors.append(f"work[{wid}].files must be a list")
-        else:
-            for p in files:
-                norm = wt.norm_rel(str(p))
-                resolved, err = wt.safe_resolve_child(root, norm)
-                if err:
-                    report.errors.append(f"work[{wid}].files invalid: {err}")
-                elif resolved is not None and not resolved.exists() and norm not in deleted_set:
-                    report.errors.append(
-                        f"work[{wid}].files references non-existent path: {norm}"
-                    )
-
-    # Verifications (Anti-Hallucination & Staleness Gate)
-    verifications = _check_id_list("verifications")
-    has_valid_verification = False
+    has_verified_ok = False
     transcript_harvested = bool((evidence_cache or {}).get("transcript_harvested"))
-    observed_checks = (evidence_cache or {}).get("observed_checks") or []
-
-    for item in verifications:
-        vid = item.get("id", "?")
-        st = item.get("status", "verified")
-        if st not in VERIFICATION_STATUSES:
-            report.errors.append(f"verifications[{vid}].status invalid: {st!r}")
+    for item in parsed["verifications"]:
+        if item.get("status", "verified") != "verified":
             continue
+        vid = str(item.get("id", "?"))
         grounding = item.get("grounding", "self_reported")
-        if grounding not in GROUNDING_TYPES:
-            report.errors.append(f"verifications[{vid}].grounding invalid: {grounding!r}")
-        if not str(item.get("claim", "")).strip():
-            report.errors.append(f"verifications[{vid}].claim must not be empty")
+        cmd = str(item.get("cmd", "")).strip()
+        evidence = str(item.get("evidence", "")).strip()
+        exit_code = item.get("exit_code")
+        err_before = len(report.errors)
 
-        if st == "verified":
-            has_valid_verification = True
-            cmd = str(item.get("cmd", "")).strip()
-            ev = str(item.get("evidence", "")).strip()
-            exit_code = item.get("exit_code")
-            if not ev or WEAK_EVIDENCE_RE.match(ev):
-                report.errors.append(
-                    f"verifications[{vid}] status='verified' requires concrete evidence, got {ev!r}"
+        if not evidence or WEAK_EVIDENCE_RE.match(evidence):
+            add_err(f"verifications[{vid}] requires concrete evidence, got {evidence!r}")
+
+        if grounding != "external_manual":
+            if not cmd and not item.get("inspected_path"):
+                add_err(f"verifications[{vid}] requires cmd or inspected_path")
+            if cmd and not (type(exit_code) is int and exit_code == 0):
+                add_err(f"verifications[{vid}] exit_code={exit_code!r} (must be 0)")
+            inspected = item.get("inspected_path")
+            if inspected:
+                res, err = wt.safe_resolve_child(root, str(inspected))
+                if err or res is None or not res.exists():
+                    add_err(f"verifications[{vid}].inspected_path missing: {wt.norm_rel(str(inspected))}")
+        elif not item.get("inspected_artifacts"):
+            add_err(f"verifications[{vid}] external_manual requires inspected_artifacts")
+
+        if transcript_harvested and cmd and grounding not in {"external_manual", "inherited"}:
+            if item.get("transcript_contradicted"):
+                add_err(
+                    f"verifications[{vid}] HALLUCINATION BLOCKED: "
+                    f"{cmd!r} exited with code {item.get('transcript_latest_exit_code')}"
                 )
-            if grounding != "external_manual":
-                if not cmd and not item.get("inspected_path"):
-                    report.errors.append(
-                        f"verifications[{vid}] status='verified' requires cmd or inspected_path"
-                    )
-                if cmd and exit_code != 0:
-                    report.errors.append(
-                        f"verifications[{vid}] status='verified' cannot have exit_code={exit_code!r} (must be 0)"
-                    )
-                if item.get("inspected_path"):
-                    ip = wt.norm_rel(str(item["inspected_path"]))
-                    res, err = wt.safe_resolve_child(root, ip)
-                    if err or res is None or not res.exists():
-                        report.errors.append(
-                            f"verifications[{vid}].inspected_path does not exist: {ip}"
-                        )
-            else:
-                if not item.get("inspected_artifacts"):
-                    report.errors.append(
-                        f"verifications[{vid}] grounding='external_manual' requires inspected_artifacts list"
-                    )
+            elif not item.get("transcript_check_id"):
+                add_err(
+                    f"verifications[{vid}] HALLUCINATION BLOCKED: "
+                    f"{cmd!r} never observed with exit_code=0"
+                )
 
-            # Cross-check against transcript evidence cache if harvested
-            if transcript_harvested and cmd and grounding not in {"external_manual", "inherited", "live_probe"}:
-                if item.get("transcript_contradicted"):
-                    report.errors.append(
-                        f"verifications[{vid}] HALLUCINATION BLOCKED: transcript shows latest run "
-                        f"of {cmd!r} exited with code {item.get('transcript_latest_exit_code')}"
-                    )
-                elif not item.get("transcript_check_id") and observed_checks:
-                    report.errors.append(
-                        f"verifications[{vid}] HALLUCINATION BLOCKED: transcript was harvested "
-                        f"but command {cmd!r} was never observed with exit_code=0; "
-                        "re-run it, mark status='implemented_unverified', or use grounding='external_manual'"
-                    )
+        if len(report.errors) == err_before:
+            has_verified_ok = True
 
+        if freshness_map and vid in freshness_map:
+            freshness, reasons = freshness_map[vid]
+        else:
             freshness, reasons = check_watched_freshness(
-                root, item, current_worktree_digest=current_worktree_digest
+                root,
+                item,
+                current_worktree_digest=current_worktree_digest,
+                current_files=current_files,
             )
-            if freshness == "stale":
-                report.warnings.append(
-                    f"verifications[{vid}] is stale ({'; '.join(reasons)})"
-                )
+        if freshness == "stale":
+            add_warn(f"verifications[{vid}] is stale ({'; '.join(reasons)})")
 
-    if has_work_verified and not has_valid_verification:
-        report.errors.append(
-            "work contains status='verified' item(s), but verifications[] has no verified check"
-        )
+    if any(item.get("status") == "verified" for item in parsed["work"]) and not has_verified_ok:
+        add_err("work has verified item(s) but verifications[] has no verified check")
 
-    # Pitfalls
-    pitfalls = _check_id_list("pitfalls")
-    for item in pitfalls:
-        pid = item.get("id", "?")
-        for req in ("symptom", "cause", "avoid"):
-            if not str(item.get(req, "")).strip():
-                report.errors.append(f"pitfalls[{pid}].{req} must not be empty")
-        if item.get("scope", "task") not in SCOPE_TYPES:
-            report.errors.append(f"pitfalls[{pid}].scope invalid: {item.get('scope')!r}")
-        if item.get("enforcement", "irreducible") not in ENFORCEMENT_TYPES:
-            report.errors.append(f"pitfalls[{pid}].enforcement invalid: {item.get('enforcement')!r}")
-        if item.get("carry_count", 0) >= 2 and item.get("enforcement") in {
-            "lint_candidate",
-            "test_candidate",
-            "type_candidate",
-        }:
-            report.warnings.append(
-                f"pitfalls[{pid}] is a {item.get('enforcement')} surviving {item.get('carry_count')} handoffs; "
-                "convert it to code check and resolve it"
-            )
+    for item in parsed["pitfalls"]:
+        cc = safe_int(item.get("carry_count", 0))
+        enf = item.get("enforcement", "irreducible")
+        if cc >= 2 and enf in {"lint_candidate", "test_candidate", "type_candidate"}:
+            add_warn(f"pitfalls[{item.get('id', '?')}] {enf} survived {cc} handoffs")
 
-    # Open questions
-    open_items = _check_id_list("open")
-    for item in open_items:
-        oid = item.get("id", "?")
-        if not str(item.get("question", "")).strip():
-            report.errors.append(f"open[{oid}].question must not be empty")
-        if not str(item.get("smallest_check", "")).strip():
-            report.errors.append(f"open[{oid}].smallest_check must not be empty")
-
-    # Next action & preread referential integrity
     nxt = doc.get("next")
     if isinstance(nxt, dict):
-        fa = str(nxt.get("first_action", "")).strip()
-        acc = str(nxt.get("acceptance", "")).strip()
-        if not fa:
-            report.errors.append("next.first_action must not be empty")
-        elif RECHECK_FIRST_ACTION_RE.match(fa):
-            report.warnings.append(
-                "next.first_action starts with repo re-check; resume already checks git/worktree drift"
-            )
-        if not acc:
-            report.errors.append("next.acceptance must not be empty")
+        first_action = str(nxt.get("first_action", "")).strip()
+        if not first_action:
+            add_err("next.first_action empty")
+        elif RECHECK_FIRST_ACTION_RE.match(first_action):
+            add_warn("next.first_action starts with repo re-check")
 
-        preconds = nxt.get("preconditions") or []
-        if not isinstance(preconds, list):
-            report.errors.append("next.preconditions must be a list")
+        if not str(nxt.get("acceptance", "")).strip():
+            add_err("next.acceptance empty")
+
+        preconditions = nxt.get("preconditions")
+        if preconditions is not None and not isinstance(preconditions, list):
+            add_err("next.preconditions must be a list")
         else:
-            for idx, p in enumerate(preconds):
-                if not isinstance(p, dict):
-                    report.errors.append(f"next.preconditions[{idx}] must be an object")
+            for idx, probe in enumerate(preconditions or ()):
+                if not isinstance(probe, dict):
+                    add_err(f"next.preconditions[{idx}] must be an object")
                     continue
-                kind = p.get("kind", "manual")
+                kind = probe.get("kind", "manual")
                 if kind not in PRECONDITION_KINDS:
-                    report.errors.append(
-                        f"next.preconditions[{idx}].kind invalid: {kind!r}"
-                    )
-                if kind != "manual" and not str(p.get("target", "")).strip():
-                    report.errors.append(
-                        f"next.preconditions[{idx}] kind={kind!r} requires non-empty target"
-                    )
+                    add_err(f"next.preconditions[{idx}].kind invalid: {kind!r}")
+                if kind != "manual" and not str(probe.get("target", "")).strip():
+                    add_err(f"next.preconditions[{idx}] requires target")
+                if kind == "text_contains" and not str(probe.get("pattern", "")):
+                    add_err(f"next.preconditions[{idx}] text_contains requires pattern")
 
-        preread = nxt.get("preread") or []
-        if not isinstance(preread, list):
-            report.errors.append("next.preread must be a list")
+        preread = nxt.get("preread")
+        if preread is not None and not isinstance(preread, list):
+            add_err("next.preread must be a list")
         else:
-            if len(preread) > MAX_PREREAD_ITEMS:
-                report.errors.append(
-                    f"next.preread has {len(preread)} items; hard limit is {MAX_PREREAD_ITEMS}"
+            pr_list = preread or []
+            if len(pr_list) > MAX_PREREAD_ITEMS:
+                add_err(f"next.preread has {len(pr_list)} items; hard limit is {MAX_PREREAD_ITEMS}")
+            for idx, item in enumerate(pr_list):
+                if not isinstance(item, dict):
+                    add_err(f"next.preread[{idx}] must be an object")
+                    continue
+                rel_p = str(item.get("path", "")).strip()
+                if not rel_p:
+                    add_err(f"next.preread[{idx}].path empty")
+                    continue
+                if not str(item.get("reason", "")).strip():
+                    add_err(f"next.preread[{idx}].reason empty")
+                info = (
+                    preread_infos[idx]
+                    if (preread_infos is not None and idx in preread_infos)
+                    else wt.read_slice_info(root, rel_p, item.get("lines"))
                 )
-            for idx, pr in enumerate(preread):
-                if not isinstance(pr, dict):
-                    report.errors.append(f"next.preread[{idx}] must be an object")
-                    continue
-                rel = wt.norm_rel(str(pr.get("path", "")))
-                if not rel:
-                    report.errors.append(f"next.preread[{idx}].path must not be empty")
-                    continue
-                if not str(pr.get("reason", "")).strip():
-                    report.errors.append(f"next.preread[{idx}].reason must not be empty")
-                info = wt.read_slice_info(root, rel, pr.get("lines"))
                 if info["status"] != "ok":
-                    report.errors.append(
-                        f"next.preread[{idx}] broken reference: {info.get('error')}"
-                    )
+                    add_err(f"next.preread[{idx}] broken reference: {info.get('error')}")
     else:
-        report.errors.append("next must be an object")
+        add_err("next must be an object")
 
-    # Size budget
-    byte_len = len(raw_serialized.encode("utf-8"))
-    if byte_len > HANDOFF_MAX_BYTES:
-        report.errors.append(
-            f"handoff.json is {byte_len} bytes (hard limit {HANDOFF_MAX_BYTES} B); compress or graduate items"
-        )
-    elif byte_len > HANDOFF_WARN_BYTES:
-        report.warnings.append(
-            f"handoff.json is {byte_len} bytes (target <= {HANDOFF_WARN_BYTES} B)"
-        )
-
+    byte_len = (
+        serialized_bytes
+        if serialized_bytes is not None
+        else len((serialized_text if serialized_text is not None else serialize_compact(doc)).encode("utf-8"))
+    )
+    _check_budget(report, byte_len, HANDOFF_WARN_BYTES, HANDOFF_MAX_BYTES, "handoff.json")
     return report
 
 
-def validate_project_doc(root: Path, doc: dict[str, Any]) -> ValidationReport:
-    """Validate .agent-handoff/project-doc.json schema, referential integrity, and size."""
+def validate_project_doc(
+    root: Path,
+    doc: dict[str, Any],
+    *,
+    serialized_bytes: int | None = None,
+    serialized_text: str | None = None,
+) -> ValidationReport:
     report = ValidationReport()
+    add_err = report.errors.append
+    add_warn = report.warnings.append
+
     if not isinstance(doc, dict):
-        report.errors.append("project-doc must be a JSON object")
+        add_err("project-doc must be an object")
         return report
 
+    if serialized_text is None and serialized_bytes is None:
+        try:
+            serialized_text = serialize_compact(doc)
+        except TypeError:
+            pass
+
     if doc.get("schema") != PROJECT_DOC_SCHEMA_VERSION:
-        report.errors.append(
-            f"project-doc.schema must be {PROJECT_DOC_SCHEMA_VERSION}, got {doc.get('schema')!r}"
-        )
+        add_err(f"project-doc.schema must be {PROJECT_DOC_SCHEMA_VERSION}")
 
-    raw = serialize_compact(doc)
-    for hit in find_secrets(raw):
-        report.errors.append(f"secret detected in project-doc: {hit}")
+    _scan_strings(doc, report, eph=False, raw_text=serialized_text)
 
-    cmds = doc.get("commands") or []
-    if not isinstance(cmds, list):
-        report.errors.append("project-doc.commands must be a list")
-    elif len(cmds) > MAX_COMMANDS:
-        report.errors.append(f"project-doc.commands has {len(cmds)} items (max {MAX_COMMANDS})")
-    else:
-        for idx, c in enumerate(cmds):
-            if not isinstance(c, dict) or not str(c.get("cmd", "")).strip():
-                report.errors.append(f"project-doc.commands[{idx}].cmd must not be empty")
-            elif c.get("role", "other") not in COMMAND_ROLES:
-                report.errors.append(f"project-doc.commands[{idx}].role invalid: {c.get('role')!r}")
+    for key, cap in (
+        ("commands", MAX_COMMANDS),
+        ("modules", MAX_MODULES),
+        ("invariants", None),
+        ("decisions", MAX_REPO_DECISIONS),
+    ):
+        val = doc.get(key)
+        if val is not None and not isinstance(val, list):
+            add_err(f"project-doc.{key} must be a list")
+        elif isinstance(val, list) and cap is not None and len(val) > cap:
+            add_err(f"project-doc.{key} exceeds max {cap}")
 
-    modules = doc.get("modules") or []
-    if not isinstance(modules, list):
-        report.errors.append("project-doc.modules must be a list")
-    elif len(modules) > MAX_MODULES:
-        report.errors.append(f"project-doc.modules has {len(modules)} items (max {MAX_MODULES})")
-    else:
-        for idx, m in enumerate(modules):
-            if not isinstance(m, dict):
-                report.errors.append(f"project-doc.modules[{idx}] must be an object")
-                continue
-            rel = wt.norm_rel(str(m.get("path", "")))
-            res, err = wt.safe_resolve_child(root, rel)
-            if err or res is None:
-                report.errors.append(f"project-doc.modules[{idx}].path invalid: {err}")
-            elif not res.exists():
-                report.warnings.append(f"BROKEN_MODULE_PATH: {rel}")
+    for idx, cmd_item in enumerate(doc["commands"] if isinstance(doc.get("commands"), list) else ()):
+        if not isinstance(cmd_item, dict) or not str(cmd_item.get("cmd", "")).strip():
+            add_err(f"project-doc.commands[{idx}].cmd empty")
+        elif cmd_item.get("role", "other") not in COMMAND_ROLES:
+            add_err(f"project-doc.commands[{idx}].role invalid: {cmd_item.get('role')!r}")
 
-    invariants = doc.get("invariants") or []
-    if not isinstance(invariants, list):
-        report.errors.append("project-doc.invariants must be a list")
-    else:
-        for idx, inv in enumerate(invariants):
-            if not isinstance(inv, dict) or not str(inv.get("rule", "")).strip():
-                report.errors.append(f"project-doc.invariants[{idx}].rule must not be empty")
-                continue
-            enforced_by = str(inv.get("enforced_by", "")).strip()
-            if enforced_by:
-                base_path = enforced_by.split("#", 1)[0].split(":", 1)[0]
-                res, err = wt.safe_resolve_child(root, base_path)
-                if err or res is None or not res.exists():
-                    report.warnings.append(
-                        f"BROKEN_ENFORCER: invariants[{inv.get('id', idx)}] -> {enforced_by}"
-                    )
+    for idx, mod in enumerate(doc["modules"] if isinstance(doc.get("modules"), list) else ()):
+        if not isinstance(mod, dict):
+            add_err(f"project-doc.modules[{idx}] must be an object")
+            continue
+        rel_p = str(mod.get("path", ""))
+        res, err = wt.safe_resolve_child(root, rel_p)
+        if err or res is None:
+            add_err(f"project-doc.modules[{idx}].path invalid: {err}")
+        elif not res.exists():
+            add_warn(f"BROKEN_MODULE_PATH: {wt.norm_rel(rel_p)}")
 
-    decisions = doc.get("decisions") or []
-    if not isinstance(decisions, list):
-        report.errors.append("project-doc.decisions must be a list")
-    elif len(decisions) > MAX_REPO_DECISIONS:
-        report.errors.append(
-            f"project-doc.decisions has {len(decisions)} items (max {MAX_REPO_DECISIONS})"
-        )
-    else:
-        for d in decisions:
-            if not isinstance(d, dict):
-                continue
-            apaths = d.get("affected_paths") or []
-            if apaths:
-                existing = 0
-                for p in apaths:
-                    res, err = wt.safe_resolve_child(root, str(p))
-                    if not err and res is not None and res.exists():
-                        existing += 1
-                if existing == 0:
-                    report.warnings.append(
-                        f"OBSOLETE_DECISION: decisions[{d.get('id', '?')}] all affected_paths missing"
-                    )
+    for idx, inv in enumerate(doc["invariants"] if isinstance(doc.get("invariants"), list) else ()):
+        if not isinstance(inv, dict) or not str(inv.get("rule", "")).strip():
+            add_err(f"project-doc.invariants[{idx}].rule empty")
+            continue
+        enforced_by = str(inv.get("enforced_by", "")).strip()
+        if enforced_by:
+            res, err = wt.safe_resolve_child(root, extract_enforcer_path(enforced_by))
+            if err or res is None or not res.exists():
+                add_warn(f"BROKEN_ENFORCER: invariants[{inv.get('id', idx)}] -> {enforced_by}")
 
-    byte_len = len(raw.encode("utf-8"))
-    if byte_len > PROJECT_DOC_MAX_BYTES:
-        report.errors.append(
-            f"project-doc.json is {byte_len} bytes (hard limit {PROJECT_DOC_MAX_BYTES} B)"
-        )
-    elif byte_len > PROJECT_DOC_WARN_BYTES:
-        report.warnings.append(
-            f"project-doc.json is {byte_len} bytes (target <= {PROJECT_DOC_WARN_BYTES} B)"
-        )
+    for idx, dec in enumerate(doc["decisions"] if isinstance(doc.get("decisions"), list) else ()):
+        if not isinstance(dec, dict):
+            continue
+        affected = dec.get("affected_paths")
+        if affected is not None and not isinstance(affected, list):
+            add_err(f"project-doc.decisions[{idx}].affected_paths must be a list")
+        elif affected:
+            any_alive = False
+            for raw_p in affected:
+                res, err = wt.safe_resolve_child(root, str(raw_p))
+                if res is not None and not err and res.exists():
+                    any_alive = True
+                    break
+            if not any_alive:
+                add_warn(f"OBSOLETE_DECISION: decisions[{dec.get('id', '?')}]")
+
+    byte_len = (
+        serialized_bytes
+        if serialized_bytes is not None
+        else len((serialized_text if serialized_text is not None else serialize_compact(doc)).encode("utf-8"))
+    )
+    _check_budget(report, byte_len, PROJECT_DOC_WARN_BYTES, PROJECT_DOC_MAX_BYTES, "project-doc.json")
     return report

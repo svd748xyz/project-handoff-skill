@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""project-handoff v4 CLI: deterministic harvest, typed delta commit, cold boot resume & doc hygiene."""
+"""project-handoff v4 CLI: harvest, typed delta commit, cold boot resume, and doc hygiene."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sys
-import uuid
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,392 +16,484 @@ import handoff_schema as schema
 import transcript_harvester as harvester
 import worktree_tracker as wt
 
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SERVER_VERIFICATION_KEYS = (
+    "transcript_check_id",
+    "transcript_latest_exit_code",
+    "transcript_contradicted",
+    "stale_reasons",
+)
+_RESET_VERIFICATION_KEYS = (
+    "checked_at",
+    "edited_after_check",
+    "files_edited_after",
+    "grounding",
+)
+_GRADUATION_ENFORCEMENTS = {"lint_candidate", "test_candidate", "type_candidate"}
+_MERGE_SPECS = (
+    ("constraints", "all", {"source": "user", "enforcement": "irreducible"}),
+    ("decisions", "all", {"scope": "task", "status": "active", "affected_paths": []}),
+    ("work", "unverified_only", {"files": []}),
+    ("pitfalls", "all", {"scope": "task", "enforcement": "irreducible"}),
+    ("open", "all", {"blocks_next": False}),
+)
+
+_PARSER: argparse.ArgumentParser | None = None
+_SNAP_CACHE: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+
 
 def _load_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read())
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = schema.serialize_compact(data).encode("utf-8")
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+def _load_snapshot(path: Path) -> tuple[dict[str, Any] | None, int | None]:
     try:
-        with open(tmp, "wb") as fh:
+        st = path.stat()
+        key = str(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = _SNAP_CACHE.get(key)
+        if cached is not None and cached[:3] == sig:
+            return cached[3], st.st_mtime_ns
+        t0 = time.time_ns()
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read())
+        if isinstance(data, dict):
+            if st.st_mtime_ns < t0 - 50_000_000:
+                if len(_SNAP_CACHE) > 16:
+                    _SNAP_CACHE.clear()
+                _SNAP_CACHE[key] = (*sig, data)
+            return data, st.st_mtime_ns
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    return None, None
+
+
+def _open_workspace(
+    root: Path,
+) -> tuple[Path, Path, dict[str, Any] | None, dict[str, Any]]:
+    resolved = wt.resolve_root(root)
+    sd = wt.state_dir(resolved)
+    prev_snap, snap_mtime = _load_snapshot(sd / wt.SNAPSHOT_FILE)
+    current = wt.capture_worktree(
+        resolved,
+        prev_snapshot=prev_snap,
+        snapshot_mtime_ns=snap_mtime,
+    )
+    return resolved, sd, prev_snap, current
+
+
+def _needs_worktree(handoff: dict[str, Any] | None) -> bool:
+    if not isinstance(handoff, dict):
+        return False
+    vers = handoff.get("verifications")
+    if not isinstance(vers, list):
+        return False
+    for item in vers:
+        if (
+            isinstance(item, dict)
+            and item.get("status") == "verified"
+            and isinstance(item.get("watched_hashes"), dict)
+            and "__worktree__" in item["watched_hashes"]
+        ):
+            return True
+    return False
+
+
+def _atomic_write_bytes(path: Path, payload: bytes, *, durable: bool = True) -> None:
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.perf_counter_ns()}"
+    done = False
+    try:
+        try:
+            fh = open(tmp_path, "wb")
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(tmp_path, "wb")
+        with fh:
             fh.write(payload)
             fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+            if durable:
+                os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        done = True
     finally:
-        if tmp.exists():
+        if not done:
             try:
-                tmp.unlink()
+                tmp_path.unlink()
             except OSError:
                 pass
-    if path.read_bytes() != payload:
-        raise RuntimeError(f"read-back mismatch after atomic write: {path}")
 
 
-def _infer_cmd_role(cmd: str) -> str:
-    c = cmd.casefold()
-    if "verify" in c:
-        return "verify"
-    if "lint" in c or "audit" in c:
-        return "lint"
-    if "test" in c or "pytest" in c or "unittest" in c:
-        return "test"
-    if "build" in c:
-        return "build"
-    if "sync" in c:
-        return "sync"
-    if "package" in c or "pack" in c:
-        return "package"
+def _atomic_write_json(path: Path, data: dict[str, Any], *, durable: bool = True) -> None:
+    payload = schema.serialize_compact(data).encode("utf-8")
+    _atomic_write_bytes(path, payload, durable=durable)
+
+
+def _infer_role(cmd: str) -> str:
+    lowered = cmd.casefold()
+    role_keywords = (
+        ("verify", ("verify",)),
+        ("lint", ("lint", "audit")),
+        ("test", ("test", "pytest", "unittest")),
+        ("build", ("build",)),
+        ("sync", ("sync",)),
+        ("package", ("package", "pack")),
+    )
+    for role, keywords in role_keywords:
+        if any(kw in lowered for kw in keywords):
+            return role
     return "other"
 
 
 def _cmd_id(cmd: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", harvester.normalize_cmd(cmd))[:36].strip("_")
-    return f"cmd_{slug or 'custom'}"
+    slug = _SLUG_RE.sub("_", harvester.normalize_cmd(cmd))[:36].strip("_") or "custom"
+    return f"cmd_{slug}"
 
 
 def _build_graduation_queue(handoff: dict[str, Any]) -> list[dict[str, Any]]:
     queue: list[dict[str, Any]] = []
-    for item in handoff.get("pitfalls") or []:
-        enf = item.get("enforcement", "irreducible")
-        cc = int(item.get("carry_count", 0))
-        if enf in {"lint_candidate", "test_candidate", "type_candidate"} or cc >= 2:
-            queue.append(
-                {
-                    "from_id": item["id"],
-                    "source": "pitfall",
-                    "enforcement": enf,
-                    "carry_count": cc,
-                    "summary": f"{item.get('symptom', '')} -> {item.get('avoid', '')}"[:160],
-                }
+    for section, source in (("pitfalls", "pitfall"), ("constraints", "constraint")):
+        for item in handoff.get(section) or ():
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            enf = item.get("enforcement", "irreducible")
+            cc = schema.safe_int(item.get("carry_count", 0))
+            eligible = enf in _GRADUATION_ENFORCEMENTS or (
+                cc >= 2 and (source == "pitfall" or not item.get("long_running"))
             )
-    for item in handoff.get("constraints") or []:
-        enf = item.get("enforcement", "irreducible")
-        cc = int(item.get("carry_count", 0))
-        if enf in {"lint_candidate", "test_candidate", "type_candidate"} or (
-            cc >= 2 and not item.get("long_running")
-        ):
-            queue.append(
-                {
-                    "from_id": item["id"],
-                    "source": "constraint",
-                    "enforcement": enf,
-                    "carry_count": cc,
-                    "summary": str(item.get("rule", ""))[:160],
-                }
-            )
+            if eligible:
+                if source == "pitfall":
+                    summary = f"{item.get('symptom', '')} -> {item.get('avoid', '')}"
+                else:
+                    summary = str(item.get("rule", ""))
+                queue.append(
+                    {
+                        "from_id": item["id"],
+                        "source": source,
+                        "enforcement": enf,
+                        "carry_count": cc,
+                        "summary": summary[:160],
+                    }
+                )
     return queue
 
 
 def _merge_id_items(
-    prev_items: list[dict[str, Any]],
-    upserts: list[dict[str, Any]],
-    resolves: list[Any],
+    prev: list[dict[str, Any]],
+    ups: Any,
+    ress: Any,
     *,
     carry_mode: str = "all",
     section_defaults: dict[str, Any] | None = None,
+    errors: list[str] | None = None,
+    section: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministically merge ID-keyed items with automatic carry_count tracking."""
-    resolve_ids: set[str] = set()
+    local_errors: list[str] = []
+    sink = errors if errors is not None else local_errors
+    sec = section or "items"
+
+    if ress is not None and not isinstance(ress, list):
+        sink.append(f"resolve.{sec} must be a list")
+        ress = []
+    if ups is not None and not isinstance(ups, list):
+        sink.append(f"upsert.{sec} must be a list")
+        ups = []
+
+    resolved_ids: set[str] = set()
     resolved_records: list[dict[str, Any]] = []
-    for r in resolves:
-        if isinstance(r, str):
-            resolve_ids.add(r)
-            resolved_records.append({"id": r})
-        elif isinstance(r, dict) and r.get("id"):
-            resolve_ids.add(str(r["id"]))
-            resolved_records.append(r)
+    for idx, rec in enumerate(ress or ()):
+        if isinstance(rec, str) and rec.strip():
+            rid = rec.strip()
+            resolved_ids.add(rid)
+            resolved_records.append({"id": rid})
+        elif isinstance(rec, dict) and str(rec.get("id", "")).strip():
+            rid = str(rec["id"]).strip()
+            resolved_ids.add(rid)
+            resolved_records.append(dict(rec))
+        else:
+            sink.append(f"resolve.{sec}[{idx}] missing id")
 
     upsert_map: dict[str, dict[str, Any]] = {}
     upsert_order: list[str] = []
-    for u in upserts:
-        if isinstance(u, dict) and u.get("id"):
-            uid = str(u["id"])
-            upsert_map[uid] = dict(u)
-            if uid not in upsert_order:
-                upsert_order.append(uid)
+    for idx, upd in enumerate(ups or ()):
+        if not isinstance(upd, dict):
+            sink.append(f"upsert.{sec}[{idx}] must be an object")
+            continue
+        uid = str(upd.get("id", "")).strip()
+        if not uid:
+            sink.append(f"upsert.{sec}[{idx}].id empty")
+            continue
+        if uid in upsert_map:
+            sink.append(f"duplicate ID {uid!r} in upsert.{sec}")
+            continue
+        upsert_map[uid] = {**upd, "id": uid}
+        upsert_order.append(uid)
 
-    merged: list[dict[str, Any]] = []
+    if errors is None and local_errors:
+        raise ValueError("; ".join(local_errors))
+
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
     defaults = section_defaults or {}
 
-    for old in prev_items:
-        if not isinstance(old, dict) or not old.get("id"):
+    for old in prev if isinstance(prev, list) else ():
+        if not isinstance(old, dict) or not str(old.get("id", "")).strip():
             continue
-        oid = str(old["id"])
-        if oid in resolve_ids:
+        oid = str(old["id"]).strip()
+        if oid in resolved_ids:
+            orig_text = old.get("rule") or old.get("avoid") or old.get("choice") or ""
             for rec in resolved_records:
                 if str(rec.get("id")) == oid:
-                    rec.setdefault("original_rule", old.get("rule") or old.get("avoid") or old.get("choice") or "")
+                    rec.setdefault("original_rule", orig_text)
             continue
         if carry_mode == "unverified_only" and old.get("status") == "verified" and oid not in upsert_map:
-            # Completed verified work from previous sessions rolls off automatically
             continue
-
-        if oid in upsert_map:
-            new_item = dict(old)
-            new_item.update(upsert_map[oid])
-            new_item["carry_count"] = int(old.get("carry_count", 0)) + 1
-            for dk, dv in defaults.items():
-                new_item.setdefault(dk, dv)
-            merged.append(new_item)
-            seen.add(oid)
-        else:
-            carried = dict(old)
-            carried["carry_count"] = int(old.get("carry_count", 0)) + 1
-            merged.append(carried)
-            seen.add(oid)
+        merged = {**defaults, **old, **upsert_map[oid]} if oid in upsert_map else dict(old)
+        merged["carry_count"] = schema.safe_int(old.get("carry_count", 0)) + 1
+        out.append(merged)
+        seen.add(oid)
 
     for uid in upsert_order:
-        if uid in seen or uid in resolve_ids:
-            continue
-        fresh = dict(upsert_map[uid])
-        fresh.setdefault("carry_count", 0)
-        for dk, dv in defaults.items():
-            fresh.setdefault(dk, dv)
-        merged.append(fresh)
-        seen.add(uid)
+        if uid not in seen and uid not in resolved_ids:
+            fresh = {**defaults, **upsert_map[uid]}
+            fresh.setdefault("carry_count", 0)
+            out.append(fresh)
+            seen.add(uid)
 
-    return merged, resolved_records
+    return out, resolved_records
+
+
+def _list_field(obj: dict[str, Any], key: str) -> list[Any]:
+    val = obj.get(key)
+    return val if isinstance(val, list) else []
 
 
 def _sync_project_doc(
     root: Path,
-    prev_doc: dict[str, Any] | None,
+    prev: dict[str, Any] | None,
     handoff: dict[str, Any],
-    doc_delta: dict[str, Any] | None,
+    doc_delta_in: dict[str, Any] | None,
     *,
     resolved_constraints: list[dict[str, Any]],
     resolved_pitfalls: list[dict[str, Any]],
     resolved_decisions: list[dict[str, Any]],
     prune_dead: bool = False,
+    root_rules: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Autonomously keep .agent-handoff/project-doc.json accurate, fresh, and compact."""
-    base = dict(prev_doc) if isinstance(prev_doc, dict) else {}
-    root_rules, _ = schema.load_root_rule_lines(root)
-    dd = doc_delta if isinstance(doc_delta, dict) else {}
+    base = dict(prev) if isinstance(prev, dict) else {}
+    doc_delta = doc_delta_in if isinstance(doc_delta_in, dict) else {}
+    rules = root_rules if root_rules is not None else schema.root_rule_files(root)
 
-    # 1. Commands (auto-synced from verified checks + explicit delta)
     cmd_map: dict[str, dict[str, Any]] = {}
-    for c in base.get("commands") or []:
-        if isinstance(c, dict) and c.get("cmd"):
-            cmd_map[harvester.normalize_cmd(str(c["cmd"]))] = dict(c)
+    for cmd_item in _list_field(base, "commands"):
+        if isinstance(cmd_item, dict) and cmd_item.get("cmd"):
+            cmd_map[harvester.normalize_cmd(str(cmd_item["cmd"]))] = dict(cmd_item)
 
-    for v in handoff.get("verifications") or []:
-        if v.get("status") == "verified" and v.get("cmd") and v.get("exit_code") == 0:
-            norm = harvester.normalize_cmd(str(v["cmd"]))
+    for ver in _list_field(handoff, "verifications"):
+        if (
+            isinstance(ver, dict)
+            and ver.get("status") == "verified"
+            and ver.get("cmd")
+            and type(ver.get("exit_code")) is int
+            and ver["exit_code"] == 0
+        ):
+            cmd_str = str(ver["cmd"])
+            norm = harvester.normalize_cmd(cmd_str)
             existing = cmd_map.get(norm, {})
             cmd_map[norm] = {
-                "id": existing.get("id") or _cmd_id(str(v["cmd"])),
-                "role": existing.get("role") or _infer_cmd_role(str(v["cmd"])),
-                "cmd": str(v["cmd"]),
+                "id": existing.get("id") or _cmd_id(cmd_str),
+                "role": existing.get("role") or _infer_role(cmd_str),
+                "cmd": cmd_str,
                 "last_exit_code": 0,
-                "last_verified_at": v.get("checked_at") or schema.now_iso(),
-                "grounding": v.get("grounding", "self_reported"),
+                "last_verified_at": ver.get("checked_at") or schema.now_iso(),
+                "grounding": ver.get("grounding", "self_reported"),
             }
 
-    for c in dd.get("commands") or []:
-        if isinstance(c, dict) and c.get("cmd"):
-            norm = harvester.normalize_cmd(str(c["cmd"]))
-            merged_c = dict(cmd_map.get(norm, {}))
-            merged_c.update(c)
-            merged_c.setdefault("id", _cmd_id(str(c["cmd"])))
-            merged_c.setdefault("role", _infer_cmd_role(str(c["cmd"])))
-            cmd_map[norm] = merged_c
+    for cmd_item in _list_field(doc_delta, "commands"):
+        if isinstance(cmd_item, dict) and cmd_item.get("cmd"):
+            cmd_str = str(cmd_item["cmd"])
+            norm = harvester.normalize_cmd(cmd_str)
+            merged_cmd = {**cmd_map.get(norm, {}), **cmd_item}
+            merged_cmd.setdefault("id", _cmd_id(cmd_str))
+            merged_cmd.setdefault("role", _infer_role(cmd_str))
+            cmd_map[norm] = merged_cmd
 
-    drop_cmds = set(dd.get("drop_commands") or [])
+    dropped_cmds = set(_list_field(doc_delta, "drop_commands"))
     commands = [
-        c for c in cmd_map.values() if c.get("id") not in drop_cmds and c.get("cmd") not in drop_cmds
+        c
+        for c in cmd_map.values()
+        if c.get("id") not in dropped_cmds and c.get("cmd") not in dropped_cmds
     ][: schema.MAX_COMMANDS]
 
-    # 2. Modules (explicit delta + live disk validation)
     mod_map: dict[str, dict[str, Any]] = {}
-    for m in base.get("modules") or []:
-        if isinstance(m, dict) and m.get("path"):
-            mod_map[wt.norm_rel(str(m["path"]))] = dict(m)
-    for m in dd.get("modules") or []:
-        if isinstance(m, dict) and m.get("path"):
-            p = wt.norm_rel(str(m["path"]))
-            mod_map[p] = {"path": p, "role": str(m.get("role", "")).strip(), "status": "valid"}
-    for dp in dd.get("drop_modules") or []:
-        mod_map.pop(wt.norm_rel(str(dp)), None)
+    for mod in _list_field(base, "modules"):
+        if isinstance(mod, dict) and mod.get("path"):
+            mod_map[wt.norm_rel(str(mod["path"]))] = dict(mod)
+    for mod in _list_field(doc_delta, "modules"):
+        if isinstance(mod, dict) and mod.get("path"):
+            norm_p = wt.norm_rel(str(mod["path"]))
+            mod_map[norm_p] = {
+                "path": norm_p,
+                "role": str(mod.get("role", "")).strip(),
+                "status": "valid",
+            }
+    for drop_p in _list_field(doc_delta, "drop_modules"):
+        mod_map.pop(wt.norm_rel(str(drop_p)), None)
 
     modules: list[dict[str, Any]] = []
-    for p, m in sorted(mod_map.items()):
-        res, err = wt.safe_resolve_child(root, p)
-        exists = (not err) and res is not None and res.exists()
-        if not exists and prune_dead:
-            continue
-        m["status"] = "valid" if exists else "missing"
-        modules.append(m)
-    modules = modules[: schema.MAX_MODULES]
+    for norm_p, mod in sorted(mod_map.items()):
+        res, err = wt.safe_resolve_child(root, norm_p)
+        exists = res is not None and not err and res.exists()
+        if exists or not prune_dead:
+            modules.append({**mod, "status": "valid" if exists else "missing"})
 
-    # 3. Invariants (explicit delta + auto-promoted graduated rules!)
     inv_map: dict[str, dict[str, Any]] = {}
-    for inv in base.get("invariants") or []:
-        if isinstance(inv, dict) and inv.get("id"):
-            inv_map[str(inv["id"])] = dict(inv)
-    for inv in dd.get("invariants") or []:
-        if isinstance(inv, dict) and inv.get("id"):
-            inv_map[str(inv["id"])] = dict(inv)
-    for drop_id in dd.get("drop_invariants") or []:
+    for src_list in (_list_field(base, "invariants"), _list_field(doc_delta, "invariants")):
+        for inv in src_list:
+            if isinstance(inv, dict) and inv.get("id"):
+                inv_map[str(inv["id"])] = dict(inv)
+    for drop_id in _list_field(doc_delta, "drop_invariants"):
         inv_map.pop(str(drop_id), None)
 
     for rec in resolved_constraints + resolved_pitfalls:
-        grad = str(rec.get("graduated_to", "")).strip()
-        if grad:
+        grad_to = str(rec.get("graduated_to", "")).strip()
+        if grad_to:
             iid = f"INV_{rec['id']}"
             inv_map[iid] = {
                 "id": iid,
-                "rule": str(rec.get("rule") or rec.get("original_rule") or f"Graduated from {rec['id']}"),
+                "rule": str(
+                    rec.get("rule") or rec.get("original_rule") or f"Graduated from {rec['id']}"
+                ),
                 "enforcement": "code",
-                "enforced_by": grad,
+                "enforced_by": grad_to,
             }
 
     invariants: list[dict[str, Any]] = []
     for inv in inv_map.values():
-        eb = str(inv.get("enforced_by", "")).strip()
-        if eb:
-            bp = eb.split("#", 1)[0].split(":", 1)[0]
-            res, err = wt.safe_resolve_child(root, bp)
-            inv["status"] = "valid" if (not err and res is not None and res.exists()) else "broken_enforcer"
+        enforced_by = str(inv.get("enforced_by", "")).strip()
+        if not enforced_by:
+            inv_ok = True
         else:
-            inv["status"] = "valid"
-        invariants.append(inv)
+            res, err = wt.safe_resolve_child(root, schema.extract_enforcer_path(enforced_by))
+            inv_ok = res is not None and not err and res.exists()
+        invariants.append({**inv, "status": "valid" if inv_ok else "broken_enforcer"})
 
-    # 4. Repo-scoped active decisions (auto-synced from handoff + preserved)
     dec_map: dict[str, dict[str, Any]] = {}
-    for d in base.get("decisions") or []:
-        if isinstance(d, dict) and d.get("id"):
-            dec_map[str(d["id"])] = dict(d)
-    for d in handoff.get("decisions") or []:
-        if d.get("scope") == "repo":
-            if d.get("status", "active") == "active":
-                dec_map[str(d["id"])] = {
-                    "id": d["id"],
-                    "choice": d["choice"],
-                    "why": d["why"],
-                    "affected_paths": d.get("affected_paths") or [],
+    for dec in _list_field(base, "decisions"):
+        if isinstance(dec, dict) and dec.get("id"):
+            dec_map[str(dec["id"])] = dict(dec)
+    for dec in _list_field(handoff, "decisions"):
+        if isinstance(dec, dict) and dec.get("scope") == "repo" and dec.get("id"):
+            did = str(dec["id"])
+            if dec.get("status", "active") == "active":
+                dec_map[did] = {
+                    "id": dec["id"],
+                    "choice": dec.get("choice", ""),
+                    "why": dec.get("why", ""),
+                    "affected_paths": dec.get("affected_paths") or [],
                 }
             else:
-                dec_map.pop(str(d["id"]), None)
-    for rd in resolved_decisions:
-        if rd.get("id"):
-            dec_map.pop(str(rd["id"]), None)
-    for drop_id in dd.get("drop_decisions") or []:
+                dec_map.pop(did, None)
+
+    drop_dec_ids = [rd.get("id") for rd in resolved_decisions if rd.get("id")] + _list_field(
+        doc_delta, "drop_decisions"
+    )
+    for drop_id in drop_dec_ids:
         dec_map.pop(str(drop_id), None)
 
     decisions: list[dict[str, Any]] = []
-    for d in dec_map.values():
-        apaths = d.get("affected_paths") or []
-        if apaths:
-            alive = [
-                p
-                for p in apaths
-                if (lambda pair: not pair[1] and pair[0] is not None and pair[0].exists())(
-                    wt.safe_resolve_child(root, str(p))
-                )
-            ]
-            if not alive and prune_dead:
-                continue
-            d["status"] = "valid" if alive else "obsolete_paths_missing"
+    for dec in dec_map.values():
+        affected = _list_field(dec, "affected_paths")
+        if not affected:
+            alive = True
         else:
-            d["status"] = "valid"
-        decisions.append(d)
-    decisions = decisions[: schema.MAX_REPO_DECISIONS]
+            alive = any(
+                (pr := wt.safe_resolve_child(root, str(p)))[0] is not None
+                and not pr[1]
+                and pr[0].exists()
+                for p in affected
+            )
+        if alive or not prune_dead:
+            decisions.append({**dec, "status": "valid" if alive else "obsolete_paths_missing"})
 
     return {
         "schema": schema.PROJECT_DOC_SCHEMA_VERSION,
         "updated_at": schema.now_iso(),
-        "root_rules_files": root_rules,
+        "root_rules_files": rules,
         "commands": commands,
-        "modules": modules,
+        "modules": modules[: schema.MAX_MODULES],
         "invariants": invariants,
-        "decisions": decisions,
+        "decisions": decisions[: schema.MAX_REPO_DECISIONS],
         "graduation_queue": _build_graduation_queue(handoff),
     }
 
 
 def cmd_harvest(root: Path, transcript: Path | None) -> int:
-    """Gather deterministic ground truth from workspace, previous state, and optional transcript."""
-    root = wt.resolve_root(root)
-    sdir = wt.state_dir(root)
-    prev_handoff = _load_json(sdir / wt.HANDOFF_FILE)
-    prev_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
-    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
-    legacy = (
-        wt.parse_legacy_markdown(root / wt.LEGACY_HANDOFF_NAME)
-        if prev_handoff is None
-        else None
-    )
+    resolved, sd, prev_snap, cwt = _open_workspace(root)
+    prev_h = _load_json(sd / wt.HANDOFF_FILE)
+    prev_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    legacy = wt.parse_legacy_markdown(resolved / wt.LEGACY_HANDOFF_NAME) if prev_h is None else None
+    prev_meta = (prev_h or {}).get("meta") or {}
 
-    current_wt = wt.capture_worktree(root)
-    prev_meta = (prev_handoff or {}).get("meta") or {}
     drift = wt.diff_worktree(
-        root,
-        current_wt,
+        resolved,
+        cwt,
         prev_snap,
         prev_head=prev_meta.get("head_sha") or (legacy or {}).get("meta", {}).get("source-revision"),
         prev_branch=prev_meta.get("branch") or (legacy or {}).get("meta", {}).get("branch"),
-        prev_scope=prev_meta.get("scope_path") if prev_handoff else None,
+        prev_scope=prev_meta.get("scope_path") if prev_h else None,
     )
 
-    transcript_data: dict[str, Any] = {
+    tr_data: dict[str, Any] = {
         "transcript_harvested": False,
         "observed_checks": [],
         "failure_to_fix_traces": [],
         "user_directives": [],
         "edited_files_observed": [],
     }
+    cache_file = sd / wt.EVIDENCE_CACHE_FILE
     if transcript is not None:
-        raw_t = harvester.harvest_transcript(transcript, root=root)
-        # Persist full observed_checks into private evidence cache so `commit` can cross-check!
-        cache_payload = {
-            "harvested_at": schema.now_iso(),
-            "transcript_harvested": True,
-            "transcript_name": raw_t["transcript_name"],
-            "observed_checks": raw_t["all_observed_checks_for_cache"],
-            "edited_files_observed": raw_t["edited_files_observed"],
-        }
-        _atomic_write_json(sdir / wt.EVIDENCE_CACHE_FILE, cache_payload)
-        transcript_data = {k: v for k, v in raw_t.items() if k != "all_observed_checks_for_cache"}
-    else:
-        # Refresh cache as non-transcript so stale caches from old sessions don't pollute
-        cache_file = sdir / wt.EVIDENCE_CACHE_FILE
-        if cache_file.exists():
-            try:
-                cache_file.unlink()
-            except OSError:
-                pass
+        harvested = harvester.harvest_transcript(transcript, root=resolved)
+        _atomic_write_json(
+            cache_file,
+            {
+                "harvested_at": schema.now_iso(),
+                "transcript_harvested": True,
+                "transcript_name": harvested["transcript_name"],
+                "observed_checks": harvested["all_observed_checks_for_cache"],
+                "edited_files_observed": harvested["edited_files_observed"],
+            },
+            durable=False,
+        )
+        tr_data = {k: v for k, v in harvested.items() if k != "all_observed_checks_for_cache"}
+    elif cache_file.exists():
+        try:
+            cache_file.unlink()
+        except OSError:
+            pass
 
-    root_rules, _ = schema.load_root_rule_lines(root)
-    pack: dict[str, Any] = {
-        "project_root": str(root),
-        "root_rules_files": root_rules,
-        "has_previous_handoff": prev_handoff is not None,
-        "previous_handoff": prev_handoff,
+    output = {
+        "project_root": str(resolved),
+        "root_rules_files": schema.root_rule_files(resolved),
+        "has_previous_handoff": prev_h is not None,
+        "previous_handoff": prev_h,
         "previous_project_doc": prev_doc,
         "legacy_markdown_handoff": legacy,
         "workspace": {
-            "branch": current_wt["branch"],
-            "head_sha": current_wt["head_sha"],
-            "scope_path": current_wt["scope_path"],
-            "working_tree_state": current_wt["working_tree_state"],
-            "worktree_digest": current_wt["worktree_digest"],
+            "branch": cwt["branch"],
+            "head_sha": cwt["head_sha"],
+            "scope_path": cwt["scope_path"],
+            "working_tree_state": cwt["working_tree_state"],
+            "worktree_digest": cwt["worktree_digest"],
             "delta_since_previous": drift,
         },
-        "transcript": transcript_data,
+        "transcript": tr_data,
     }
-    print(json.dumps(pack, ensure_ascii=False, indent=2))
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -413,218 +505,217 @@ def cmd_commit(
     strict: bool = False,
     prune_dead: bool = False,
 ) -> int:
-    """Apply ID-keyed delta, run hard code gates, sync project-doc.json, and atomically save."""
-    root = wt.resolve_root(root)
-    sdir = wt.state_dir(root)
-    default_delta = sdir / wt.DELTA_FILE
-    used_default_delta = delta_path is None
+    resolved, sd, prev_snap, cwt = _open_workspace(root)
+    default_delta = sd / wt.DELTA_FILE
+    used_default = delta_path is None
 
     if delta_path == "-":
-        raw_delta_text = sys.stdin.read()
+        raw = sys.stdin.read()
     else:
-        src = default_delta if delta_path is None else Path(delta_path).expanduser().resolve()
+        src = default_delta if used_default else Path(delta_path).expanduser().resolve()
         if not src.is_file():
             raise ValueError(f"delta file not found: {src}")
-        raw_delta_text = src.read_text(encoding="utf-8")
+        raw = src.read_text(encoding="utf-8")
 
     try:
-        delta = json.loads(raw_delta_text)
+        delta = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(f"delta is not valid JSON: {exc}") from exc
     if not isinstance(delta, dict):
         raise ValueError("delta root must be a JSON object")
 
-    prev_handoff = _load_json(sdir / wt.HANDOFF_FILE)
-    prev_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
-    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
-    ev_cache = _load_json(sdir / wt.EVIDENCE_CACHE_FILE)
+    prev_h = _load_json(sd / wt.HANDOFF_FILE)
+    prev_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    ev_cache = _load_json(sd / wt.EVIDENCE_CACHE_FILE)
+    prev_meta = (prev_h or {}).get("meta") or {}
 
-    current_wt = wt.capture_worktree(root)
-    prev_meta = (prev_handoff or {}).get("meta") or {}
     drift = wt.diff_worktree(
-        root,
-        current_wt,
+        resolved,
+        cwt,
         prev_snap,
         prev_head=prev_meta.get("head_sha"),
         prev_branch=prev_meta.get("branch"),
-        prev_scope=prev_meta.get("scope_path") if prev_handoff else None,
+        prev_scope=prev_meta.get("scope_path") if prev_h else None,
     )
 
-    upsert = delta.get("upsert") if isinstance(delta.get("upsert"), dict) else {}
-    resolve = delta.get("resolve") if isinstance(delta.get("resolve"), dict) else {}
+    delta_errors = [
+        f"delta.{field} must be an object"
+        for field in ("upsert", "resolve")
+        if delta.get(field) is not None and not isinstance(delta[field], dict)
+    ]
+    upsert = delta["upsert"] if isinstance(delta.get("upsert"), dict) else {}
+    resolve = delta["resolve"] if isinstance(delta.get("resolve"), dict) else {}
+    prev_obj = prev_h or {}
 
-    # Merge each ID-keyed section deterministically
-    constraints, res_constraints = _merge_id_items(
-        (prev_handoff or {}).get("constraints") or [],
-        upsert.get("constraints") or [],
-        resolve.get("constraints") or [],
-        section_defaults={"source": "user", "enforcement": "irreducible"},
-    )
-    decisions, res_decisions = _merge_id_items(
-        (prev_handoff or {}).get("decisions") or [],
-        upsert.get("decisions") or [],
-        resolve.get("decisions") or [],
-        section_defaults={"scope": "task", "status": "active", "affected_paths": []},
-    )
+    merged: dict[str, list[dict[str, Any]]] = {}
+    resolved_recs: dict[str, list[dict[str, Any]]] = {}
+    for sec, carry_mode, defaults in _MERGE_SPECS:
+        merged[sec], resolved_recs[sec] = _merge_id_items(
+            prev_obj.get(sec) or [],
+            upsert.get(sec),
+            resolve.get(sec),
+            carry_mode=carry_mode,
+            section_defaults=defaults,
+            errors=delta_errors,
+            section=sec,
+        )
 
-    work_items, _ = _merge_id_items(
-        (prev_handoff or {}).get("work") or [],
-        upsert.get("work") or [],
-        resolve.get("work") or [],
-        carry_mode="unverified_only",
-        section_defaults={"files": []},
-    )
-    pitfalls, res_pitfalls = _merge_id_items(
-        (prev_handoff or {}).get("pitfalls") or [],
-        upsert.get("pitfalls") or [],
-        resolve.get("pitfalls") or [],
-        section_defaults={"scope": "task", "enforcement": "irreducible"},
-    )
-    open_items, _ = _merge_id_items(
-        (prev_handoff or {}).get("open") or [],
-        upsert.get("open") or [],
-        resolve.get("open") or [],
-        section_defaults={"blocks_next": False},
-    )
-
-    # Merge verifications + enrich with transcript grounding & watched_hashes
-    raw_prev_v = (prev_handoff or {}).get("verifications") or []
-    upsert_v = upsert.get("verifications") or []
-    resolve_v = resolve.get("verifications") or []
-    prev_v_ids = {str(x.get("id")) for x in raw_prev_v if isinstance(x, dict) and x.get("id")}
-    upsert_v_ids = {str(x.get("id")) for x in upsert_v if isinstance(x, dict) and x.get("id")}
+    raw_prev_vers = prev_obj.get("verifications") or []
+    raw_up_vers = upsert.get("verifications")
+    up_ver_map = {
+        str(item["id"]).strip(): item
+        for item in (raw_up_vers if isinstance(raw_up_vers, list) else ())
+        if isinstance(item, dict) and str(item.get("id", "")).strip()
+    }
+    prev_ver_ids = {
+        str(item["id"]).strip()
+        for item in raw_prev_vers
+        if isinstance(item, dict) and str(item.get("id", "")).strip()
+    }
     verifications, _ = _merge_id_items(
-        raw_prev_v,
-        upsert_v,
-        resolve_v,
+        raw_prev_vers,
+        raw_up_vers,
+        resolve.get("verifications"),
         section_defaults={"status": "verified"},
+        errors=delta_errors,
+        section="verifications",
     )
 
-    observed_checks = (ev_cache or {}).get("observed_checks") or []
-    transcript_harvested = bool((ev_cache or {}).get("transcript_harvested"))
-    session_touched_files = sorted(
-        set(drift.get("dirty_added") or [])
-        | set(drift.get("dirty_modified") or [])
-        | set(drift.get("committed_files_since_prev") or [])
-    )[:20]
+    obs_checks = (ev_cache or {}).get("observed_checks") or []
+    tr_harvested = bool((ev_cache or {}).get("transcript_harvested"))
+    touched = sorted(
+        set(drift["dirty_added"])
+        | set(drift["dirty_modified"])
+        | set(drift["committed_files_since_prev"])
+    )[:10]
+    freshness_map: dict[str, tuple[str, list[str]]] = {}
+    cur_files = cwt.get("files") or {}
 
-    for v in verifications:
-        vid = str(v.get("id", ""))
-        is_new_or_updated = vid in upsert_v_ids or vid not in prev_v_ids
-        if is_new_or_updated:
-            v.setdefault("checked_at", schema.now_iso())
-            cmd = str(v.get("cmd", "")).strip()
-            # Grounding against harvested transcript
-            if transcript_harvested and cmd and v.get("grounding") not in {"external_manual", "live_probe"}:
-                matched = harvester.match_command_in_checks(cmd, observed_checks)
+    for ver in verifications:
+        vid = str(ver.get("id", "")).strip()
+        if vid in up_ver_map or vid not in prev_ver_ids:
+            fresh_input = up_ver_map.get(vid) or {}
+            for key in _SERVER_VERIFICATION_KEYS:
+                ver.pop(key, None)
+            for key in _RESET_VERIFICATION_KEYS:
+                if key not in fresh_input:
+                    ver.pop(key, None)
+
+            declared_grounding = fresh_input.get("grounding")
+            if declared_grounding in {"inherited", "transcript"}:
+                delta_errors.append(
+                    f"verifications[{vid}] cannot self-declare grounding={declared_grounding!r}"
+                )
+            elif (
+                tr_harvested
+                and declared_grounding == "live_probe"
+                and str(ver.get("cmd", "")).strip()
+            ):
+                delta_errors.append(
+                    f"verifications[{vid}] cannot bypass transcript with live_probe"
+                )
+
+            ver.setdefault("checked_at", schema.now_iso())
+            cmd = str(ver.get("cmd", "")).strip()
+            if tr_harvested and cmd and ver.get("grounding") != "external_manual":
+                matched = harvester.match_command_in_checks(cmd, obs_checks)
                 if matched is not None:
-                    v["transcript_check_id"] = matched["check_id"]
-                    v["transcript_latest_exit_code"] = matched.get("exit_code")
-                    if matched.get("exit_code") == 0:
-                        v["grounding"] = "transcript"
-                        v["exit_code"] = 0
+                    matched_ec = matched.get("exit_code")
+                    ver["transcript_latest_exit_code"] = matched_ec
+                    if type(matched_ec) is int and matched_ec == 0:
+                        ver["transcript_check_id"] = matched["check_id"]
+                        ver["grounding"] = "transcript"
+                        ver["exit_code"] = 0
                         if matched.get("timestamp"):
-                            v["checked_at"] = matched["timestamp"]
+                            ver["checked_at"] = matched["timestamp"]
                         if matched.get("edited_after_check"):
                             after_files = matched.get("files_edited_after") or []
-                            explicit_watched = v.get("watched_paths")
-                            if isinstance(explicit_watched, list) and explicit_watched:
-                                norm_watched = {wt.norm_rel(str(p)) for p in explicit_watched}
-                                overlap = [f for f in after_files if wt.norm_rel(f) in norm_watched]
+                            wp = ver.get("watched_paths")
+                            if isinstance(wp, list) and wp:
+                                watched_norm = {wt.norm_rel(str(p)) for p in wp}
+                                overlap = [
+                                    f for f in after_files if wt.norm_rel(f) in watched_norm
+                                ]
                                 if overlap:
-                                    v["edited_after_check"] = True
-                                    v["files_edited_after"] = overlap
-                                else:
-                                    v.pop("edited_after_check", None)
-                                    v.pop("files_edited_after", None)
+                                    ver["edited_after_check"] = True
+                                    ver["files_edited_after"] = overlap
                             else:
-                                v["edited_after_check"] = True
-                                v["files_edited_after"] = after_files
-                        else:
-                            v.pop("edited_after_check", None)
-                            v.pop("files_edited_after", None)
-                        v.pop("transcript_contradicted", None)
-                    elif matched.get("exit_code") is not None:
-                        v["transcript_contradicted"] = True
+                                ver["edited_after_check"] = True
+                                ver["files_edited_after"] = after_files
+                    else:
+                        ver["transcript_contradicted"] = True
+            else:
+                ver.setdefault("grounding", "self_reported")
+
+            wp = ver.get("watched_paths")
+            has_wp = isinstance(wp, list) and bool(wp)
+            if has_wp:
+                targets = [str(p) for p in wp]
+            elif ver.get("inspected_path"):
+                targets = [str(ver["inspected_path"])]
+            else:
+                targets = touched
+
+            watched_hashes: dict[str, str] = {}
+            if not has_wp and not ver.get("inspected_path") and cwt.get("is_git"):
+                watched_hashes["__worktree__"] = cwt["worktree_digest"]
+            for target in targets:
+                norm_t = wt.norm_rel(target)
+                if norm_t in cur_files:
+                    watched_hashes[norm_t] = cur_files[norm_t].get("digest", "missing")
                 else:
-                    v.pop("transcript_check_id", None)
-                    v.pop("transcript_contradicted", None)
-            else:
-                v.setdefault("grounding", "self_reported")
+                    res, err = wt.safe_resolve_child(resolved, target)
+                    if res is not None and not err:
+                        watched_hashes[norm_t] = wt.file_fingerprint(res).get("digest", "missing")
+            ver["watched_hashes"] = watched_hashes
+        elif ver.get("grounding") == "self_reported":
+            ver["grounding"] = "inherited"
 
-            # Auto-compute watched_hashes so future edits automatically invalidate freshness!
-            wpaths = v.get("watched_paths")
-            whashes: dict[str, str] = {}
-            if isinstance(wpaths, list) and wpaths:
-                for wp in wpaths:
-                    rel = wt.norm_rel(str(wp))
-                    res, err = wt.safe_resolve_child(root, rel)
-                    if not err and res is not None:
-                        whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
-            elif v.get("inspected_path"):
-                rel = wt.norm_rel(str(v["inspected_path"]))
-                res, err = wt.safe_resolve_child(root, rel)
-                if not err and res is not None:
-                    whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
-            else:
-                # Default: bind to worktree digest + session touched files
-                if current_wt.get("is_git"):
-                    whashes["__worktree__"] = current_wt["worktree_digest"]
-                for rel in session_touched_files[:10]:
-                    res, err = wt.safe_resolve_child(root, rel)
-                    if not err and res is not None:
-                        whashes[rel] = wt.file_fingerprint(res).get("digest", "missing")
-            v["watched_hashes"] = whashes
-        else:
-            if v.get("grounding") == "self_reported":
-                v["grounding"] = "inherited"
-
-        # Compute live freshness
         freshness, reasons = schema.check_watched_freshness(
-            root, v, current_worktree_digest=current_wt.get("worktree_digest")
+            resolved,
+            ver,
+            current_worktree_digest=cwt.get("worktree_digest"),
+            current_files=cur_files,
         )
-        v["freshness"] = freshness
+        freshness_map[vid] = (freshness, reasons)
+        ver["freshness"] = freshness
         if freshness == "stale":
-            v["stale_reasons"] = reasons
+            ver["stale_reasons"] = reasons
         else:
-            v.pop("stale_reasons", None)
+            ver.pop("stale_reasons", None)
 
-    # Goal & Next
-    prev_goal = (prev_handoff or {}).get("goal") or {}
-    goal = dict(prev_goal)
-    if isinstance(delta.get("goal"), dict):
-        goal.update(delta["goal"])
-    goal.setdefault("scope_changes", [])
+    goal = {
+        "scope_changes": [],
+        **(prev_obj.get("goal") or {}),
+        **(delta["goal"] if isinstance(delta.get("goal"), dict) else {}),
+    }
+    nxt = {
+        "preconditions": [],
+        "preread": [],
+        "remaining_steps": [],
+        **(prev_obj.get("next") or {}),
+        **(delta["next"] if isinstance(delta.get("next"), dict) else {}),
+    }
 
-    prev_next = (prev_handoff or {}).get("next") or {}
-    nxt = dict(prev_next)
-    if isinstance(delta.get("next"), dict):
-        nxt.update(delta["next"])
-    nxt.setdefault("preconditions", [])
-    nxt.setdefault("preread", [])
-    nxt.setdefault("remaining_steps", [])
+    preread_infos: dict[int, dict[str, Any]] = {}
+    if isinstance(nxt.get("preread"), list):
+        enriched: list[Any] = []
+        for idx, pr in enumerate(nxt["preread"]):
+            if not isinstance(pr, dict):
+                enriched.append(pr)
+                continue
+            item = dict(pr)
+            raw_path = str(pr.get("path", ""))
+            info = wt.read_slice_info(resolved, raw_path, item.get("lines"))
+            preread_infos[idx] = info
+            item["path"] = wt.norm_rel(raw_path)
+            if info["status"] == "ok":
+                item["slice_sha256"] = info["slice_sha256"]
+                item["total_lines"] = info["total_lines"]
+            enriched.append(item)
+        nxt["preread"] = enriched
 
-    # Enrich preread items with slice_sha256 deterministically
-    enriched_preread: list[dict[str, Any]] = []
-    for pr in nxt.get("preread") or []:
-        if not isinstance(pr, dict):
-            enriched_preread.append(pr)
-            continue
-        item = dict(pr)
-        rel = wt.norm_rel(str(item.get("path", "")))
-        item["path"] = rel
-        info = wt.read_slice_info(root, rel, item.get("lines"))
-        if info["status"] == "ok":
-            item["slice_sha256"] = info["slice_sha256"]
-            item["total_lines"] = info["total_lines"]
-        enriched_preread.append(item)
-    nxt["preread"] = enriched_preread
-
-    session_scope = str(
-        delta.get("session_scope") or prev_meta.get("session_scope") or ""
-    ).strip()
-
-    session_delta_summary: dict[str, Any] = {
+    session_delta: dict[str, Any] = {
         "commits": drift["commits_since_prev"][:10],
         "added": drift["dirty_added"][:15],
         "modified": drift["dirty_modified"][:15],
@@ -633,108 +724,126 @@ def cmd_commit(
         "unchanged_preexisting_dirty": drift["unchanged_preexisting_dirty_count"],
     }
     if len(drift["dirty_added"]) > 15:
-        session_delta_summary["added_more"] = len(drift["dirty_added"]) - 15
+        session_delta["added_more"] = len(drift["dirty_added"]) - 15
     if len(drift["dirty_modified"]) > 15:
-        session_delta_summary["modified_more"] = len(drift["dirty_modified"]) - 15
+        session_delta["modified_more"] = len(drift["dirty_modified"]) - 15
 
-    composed: dict[str, Any] = {
+    composed = {
         "meta": {
             "schema": schema.HANDOFF_SCHEMA_VERSION,
             "updated_at": schema.now_iso(),
-            "session_scope": session_scope,
-            "branch": current_wt["branch"],
-            "head_sha": current_wt["head_sha"],
-            "scope_path": current_wt["scope_path"],
-            "working_tree_state": current_wt["working_tree_state"],
-            "worktree_digest": current_wt["worktree_digest"],
-            "session_delta": session_delta_summary,
+            "session_scope": str(
+                delta.get("session_scope") or prev_meta.get("session_scope") or ""
+            ).strip(),
+            "branch": cwt["branch"],
+            "head_sha": cwt["head_sha"],
+            "scope_path": cwt["scope_path"],
+            "working_tree_state": cwt["working_tree_state"],
+            "worktree_digest": cwt["worktree_digest"],
+            "session_delta": session_delta,
         },
         "goal": goal,
-        "constraints": constraints,
-        "decisions": decisions,
-        "work": work_items,
+        **merged,
         "verifications": verifications,
-        "pitfalls": pitfalls,
-        "open": open_items,
         "next": nxt,
     }
 
-    deleted_paths = set(drift.get("dirty_deleted") or []) | set(drift.get("dirty_removed") or [])
-    for rel, fp in current_wt.get("files", {}).items():
-        if "D" in str(fp.get("xy", "")):
-            deleted_paths.add(rel)
-
-    h_report = schema.validate_handoff(
-        root,
+    deleted_paths = (
+        set(drift["dirty_deleted"])
+        | set(drift["dirty_removed"])
+        | {k for k, fp in cur_files.items() if "D" in str(fp.get("xy", ""))}
+    )
+    root_rules, root_lines = schema.load_root_rule_lines(resolved)
+    handoff_text = schema.serialize_compact(composed)
+    handoff_bytes = handoff_text.encode("utf-8")
+    handoff_report = schema.validate_handoff(
+        resolved,
         composed,
         evidence_cache=ev_cache,
         deleted_paths=deleted_paths,
-        current_worktree_digest=current_wt.get("worktree_digest"),
+        current_worktree_digest=cwt.get("worktree_digest"),
+        current_files=cur_files,
+        serialized_bytes=len(handoff_bytes),
+        serialized_text=handoff_text,
+        preread_infos=preread_infos,
+        freshness_map=freshness_map,
+        root_lines=root_lines,
     )
 
     project_doc = _sync_project_doc(
-        root,
+        resolved,
         prev_doc,
         composed,
         delta.get("project_doc"),
-        resolved_constraints=res_constraints,
-        resolved_pitfalls=res_pitfalls,
-        resolved_decisions=res_decisions,
+        resolved_constraints=resolved_recs["constraints"],
+        resolved_pitfalls=resolved_recs["pitfalls"],
+        resolved_decisions=resolved_recs["decisions"],
         prune_dead=prune_dead,
+        root_rules=root_rules,
     )
-    d_report = schema.validate_project_doc(root, project_doc)
+    doc_text = schema.serialize_compact(project_doc)
+    doc_bytes = doc_text.encode("utf-8")
+    doc_report = schema.validate_project_doc(
+        resolved,
+        project_doc,
+        serialized_bytes=len(doc_bytes),
+        serialized_text=doc_text,
+    )
 
-    all_errors = h_report.errors + d_report.errors
-    all_warnings = h_report.warnings + d_report.warnings
-    handoff_bytes = len(schema.serialize_compact(composed).encode("utf-8"))
-    doc_bytes = len(schema.serialize_compact(project_doc).encode("utf-8"))
-
-    for err in all_errors:
+    errors = delta_errors + handoff_report.errors + doc_report.errors
+    warnings = handoff_report.warnings + doc_report.warnings
+    for err in errors:
         print(f"ERROR: {err}")
-    for warn in all_warnings:
+    for warn in warnings:
         print(f"WARNING: {warn}")
 
-    failed = bool(all_errors) or (strict and bool(all_warnings))
+    failed = bool(errors) or (strict and bool(warnings))
     if preview or failed:
-        status_word = "FAIL" if failed else "PREVIEW_OK"
+        label = "FAIL" if failed else "PREVIEW_OK"
         print(
-            f"{status_word}: handoff={handoff_bytes}B project_doc={doc_bytes}B "
-            f"errors={len(all_errors)} warnings={len(all_warnings)}"
+            f"{label}: handoff={len(handoff_bytes)}B project_doc={len(doc_bytes)}B "
+            f"errors={len(errors)} warnings={len(warnings)}"
         )
         return 1 if failed else 0
 
-    # Atomic writes + snapshot update
-    _atomic_write_json(sdir / wt.HANDOFF_FILE, composed)
-    _atomic_write_json(sdir / wt.PROJECT_DOC_FILE, project_doc)
-    _atomic_write_json(
-        sdir / wt.SNAPSHOT_FILE,
-        {
-            "captured_at": composed["meta"]["updated_at"],
-            "branch": current_wt["branch"],
-            "head_sha": current_wt["head_sha"],
-            "worktree_digest": current_wt["worktree_digest"],
-            "files": current_wt["files"],
-        },
-    )
+    _atomic_write_bytes(sd / wt.HANDOFF_FILE, handoff_bytes, durable=True)
+    doc_changed = prev_doc is None or {
+        k: v for k, v in prev_doc.items() if k != "updated_at"
+    } != {k: v for k, v in project_doc.items() if k != "updated_at"}
+    if doc_changed:
+        _atomic_write_bytes(sd / wt.PROJECT_DOC_FILE, doc_bytes, durable=True)
 
-    # Clean up default delta file on success
-    if used_default_delta and default_delta.is_file():
+    snap_body = {
+        k: cwt[k]
+        for k in ("branch", "head_sha", "worktree_digest", "files", "head_tree_sha", "index_mtime_ns")
+        if cwt.get(k) is not None
+    }
+    snap_changed = prev_snap is None or {
+        k: v for k, v in prev_snap.items() if k != "captured_at"
+    } != snap_body
+    if snap_changed:
+        _atomic_write_json(
+            sd / wt.SNAPSHOT_FILE,
+            {"captured_at": composed["meta"]["updated_at"], **snap_body},
+            durable=False,
+        )
+
+    if used_default and default_delta.is_file():
         try:
             default_delta.unlink()
         except OSError:
             pass
 
-    grad = project_doc.get("graduation_queue") or []
     print(
         json.dumps(
             {
                 "status": "SAVED",
-                "handoff_path": str(sdir / wt.HANDOFF_FILE),
-                "handoff_bytes": handoff_bytes,
-                "project_doc_path": str(sdir / wt.PROJECT_DOC_FILE),
-                "project_doc_bytes": doc_bytes,
-                "warnings": all_warnings,
-                "graduation_queue": grad,
+                "handoff_path": str(sd / wt.HANDOFF_FILE),
+                "handoff_bytes": len(handoff_bytes),
+                "project_doc_path": str(sd / wt.PROJECT_DOC_FILE),
+                "project_doc_bytes": len(doc_bytes),
+                "warnings": warnings,
+                "graduation_queue": project_doc.get("graduation_queue") or [],
             },
             ensure_ascii=False,
             indent=2,
@@ -743,33 +852,24 @@ def cmd_commit(
     return 0
 
 
-def cmd_resume(
-    root: Path,
-    *,
-    inline_preread: bool = True,
-    run_probes: bool = True,
-) -> int:
-    """Single-command AI cold-start boot packet with drift, staleness, slice hashes & safe probes."""
-    root = wt.resolve_root(root)
-    sdir = wt.state_dir(root)
-    handoff = _load_json(sdir / wt.HANDOFF_FILE)
-    project_doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
-    prev_snap = _load_json(sdir / wt.SNAPSHOT_FILE)
-    current_wt = wt.capture_worktree(root)
+def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = True) -> int:
+    resolved, sd, prev_snap, cwt = _open_workspace(root)
+    handoff = _load_json(sd / wt.HANDOFF_FILE)
+    project_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
 
     if handoff is None:
-        legacy = wt.parse_legacy_markdown(root / wt.LEGACY_HANDOFF_NAME)
-        if legacy:
+        legacy = wt.parse_legacy_markdown(resolved / wt.LEGACY_HANDOFF_NAME)
+        if legacy is not None:
             print(
                 json.dumps(
                     {
                         "status": "LEGACY_MARKDOWN_FOUND",
-                        "message": "No .agent-handoff/handoff.json found; legacy 项目开发交接.md loaded.",
+                        "message": "Legacy 项目开发交接.md loaded.",
                         "legacy": legacy,
                         "current_workspace": {
-                            "branch": current_wt["branch"],
-                            "head_sha": current_wt["head_sha"],
-                            "working_tree_state": current_wt["working_tree_state"],
+                            "branch": cwt["branch"],
+                            "head_sha": cwt["head_sha"],
+                            "working_tree_state": cwt["working_tree_state"],
                         },
                     },
                     ensure_ascii=False,
@@ -777,283 +877,323 @@ def cmd_resume(
                 )
             )
             return 0
-        print(json.dumps({"status": "NO_HANDOFF", "root": str(root)}, ensure_ascii=False))
+        print(json.dumps({"status": "NO_HANDOFF", "root": str(resolved)}, ensure_ascii=False))
         return 1
 
-    meta = handoff.get("meta") or {}
+    meta = handoff["meta"] if isinstance(handoff.get("meta"), dict) else {}
+    cur_files = cwt.get("files") or {}
     drift = wt.diff_worktree(
-        root,
-        current_wt,
+        resolved,
+        cwt,
         prev_snap,
         prev_head=meta.get("head_sha"),
         prev_branch=meta.get("branch"),
         prev_scope=meta.get("scope_path"),
     )
 
-    # Live freshness check for every verification
-    live_verifications: list[dict[str, Any]] = []
+    live_vers: list[dict[str, Any]] = []
     stale_count = 0
-    for v in handoff.get("verifications") or []:
+    for ver in handoff["verifications"] if isinstance(handoff.get("verifications"), list) else ():
+        if not isinstance(ver, dict):
+            continue
         freshness, reasons = schema.check_watched_freshness(
-            root, v, current_worktree_digest=current_wt.get("worktree_digest")
+            resolved,
+            ver,
+            current_worktree_digest=cwt.get("worktree_digest"),
+            current_files=cur_files,
         )
         if freshness == "stale":
             stale_count += 1
-        item = {
-            "id": v.get("id"),
-            "claim": v.get("claim"),
-            "cmd": v.get("cmd"),
-            "status": v.get("status"),
-            "grounding": v.get("grounding"),
+        entry: dict[str, Any] = {
+            "id": ver.get("id"),
+            "claim": ver.get("claim"),
+            "cmd": ver.get("cmd"),
+            "status": ver.get("status"),
+            "grounding": ver.get("grounding"),
+            "evidence": ver.get("evidence"),
+            "checked_at": ver.get("checked_at"),
             "freshness": freshness,
-            "evidence": v.get("evidence"),
-            "checked_at": v.get("checked_at"),
         }
         if reasons:
-            item["stale_reasons"] = reasons
-        live_verifications.append(item)
+            entry["stale_reasons"] = reasons
+        live_vers.append(entry)
 
-    # Live preread integrity check + bounded inline slices
+    nxt = handoff["next"] if isinstance(handoff.get("next"), dict) else {}
     live_preread: list[dict[str, Any]] = []
-    preread_budget = 6_000
-    for pr in (handoff.get("next") or {}).get("preread") or []:
+    inline_budget = 6_000
+    for pr in nxt["preread"] if isinstance(nxt.get("preread"), list) else ():
+        if not isinstance(pr, dict):
+            continue
         rel = wt.norm_rel(str(pr.get("path", "")))
-        info = wt.read_slice_info(root, rel, pr.get("lines"), max_inline_chars=1600)
-        entry: dict[str, Any] = {
-            "path": rel,
-            "lines": pr.get("lines"),
-            "reason": pr.get("reason"),
-        }
+        info = wt.read_slice_info(resolved, rel, pr.get("lines"), max_inline_chars=1600)
+        entry = {"path": rel, "lines": pr.get("lines"), "reason": pr.get("reason")}
         if info["status"] != "ok":
             entry["integrity"] = info["status"].upper()
             entry["error"] = info.get("error")
         else:
-            expected = pr.get("slice_sha256")
-            if expected and info["slice_sha256"] != expected:
-                entry["integrity"] = "MODIFIED_SINCE_HANDOFF"
-            else:
-                entry["integrity"] = "VALID"
+            changed = bool(pr.get("slice_sha256") and info["slice_sha256"] != pr["slice_sha256"])
+            entry["integrity"] = "MODIFIED_SINCE_HANDOFF" if changed else "VALID"
             entry["total_lines"] = info["total_lines"]
-            if inline_preread and preread_budget > 0:
-                txt = info["text"][:preread_budget]
-                entry["content"] = txt
-                preread_budget -= len(txt)
+            if inline_preread and inline_budget > 0:
+                snippet = info["text"][:inline_budget]
+                entry["content"] = snippet
+                inline_budget -= len(snippet)
         live_preread.append(entry)
 
-    # Live safe precondition probes
-    live_probes: list[dict[str, Any]] = []
-    for p in (handoff.get("next") or {}).get("preconditions") or []:
-        if run_probes:
-            live_probes.append(schema.evaluate_precondition(root, p))
-        else:
-            live_probes.append(p)
+    preconditions = nxt["preconditions"] if isinstance(nxt.get("preconditions"), list) else []
+    needs_proc = run_probes and any(
+        isinstance(p, dict) and p.get("kind") == "process_absent" for p in preconditions
+    )
+    proc_snapshot = schema._list_running_processes() if needs_proc else None
+    live_probes = [
+        schema.evaluate_precondition(
+            resolved, p, current_worktree=cwt, process_snapshot=proc_snapshot
+        )
+        if run_probes
+        else p
+        for p in preconditions
+    ]
 
-    # Alert banner for high-priority anomalies
     alerts: list[str] = []
     if drift["branch_changed"]:
         alerts.append(f"BRANCH_DRIFT: {drift.get('branch_change')}")
     if drift["head_changed"]:
-        alerts.append(
-            f"HEAD_DRIFT: {len(drift['commits_since_prev'])} commit(s) since handoff"
-            + (" [HISTORY_REWRITTEN]" if drift["history_rewritten"] else "")
-            + (" [BASELINE_MISSING]" if drift["baseline_missing"] else "")
-        )
+        alert = f"HEAD_DRIFT: {len(drift['commits_since_prev'])} commit(s)"
+        if drift["history_rewritten"]:
+            alert += " [HISTORY_REWRITTEN]"
+        if drift["baseline_missing"]:
+            alert += " [BASELINE_MISSING]"
+        alerts.append(alert)
     if drift["dirty_drift"]:
-        parts = []
-        if drift["dirty_added"]:
-            parts.append(f"+{len(drift['dirty_added'])} added ({', '.join(drift['dirty_added'][:3])})")
-        if drift["dirty_modified"]:
-            parts.append(f"~{len(drift['dirty_modified'])} modified ({', '.join(drift['dirty_modified'][:3])})")
-        if drift["dirty_deleted"]:
-            parts.append(f"-{len(drift['dirty_deleted'])} deleted ({', '.join(drift['dirty_deleted'][:3])})")
+        parts = [
+            f"{sym}{len(drift[key])} {label} ({', '.join(drift[key][:3])})"
+            for sym, key, label in (
+                ("+", "dirty_added", "added"),
+                ("~", "dirty_modified", "modified"),
+                ("-", "dirty_deleted", "deleted"),
+            )
+            if drift[key]
+        ]
         if drift["dirty_removed"]:
             parts.append(f"{len(drift['dirty_removed'])} cleared")
-        alerts.append("DIRTY_WORKTREE_DRIFT: " + ", ".join(parts) + " since handoff")
+        alerts.append("DIRTY_WORKTREE_DRIFT: " + ", ".join(parts))
     if stale_count:
-        alerts.append(f"STALE_VERIFICATIONS: {stale_count} verification(s) invalidated by later edits")
-    broken_pr = [p["path"] for p in live_preread if p.get("integrity") not in {"VALID", "MODIFIED_SINCE_HANDOFF"}]
+        alerts.append(f"STALE_VERIFICATIONS: {stale_count}")
+    broken_pr = [
+        p["path"]
+        for p in live_preread
+        if p.get("integrity") not in {"VALID", "MODIFIED_SINCE_HANDOFF"}
+    ]
     if broken_pr:
         alerts.append(f"BROKEN_PREREAD: {', '.join(broken_pr)}")
-    failed_probes = [p for p in live_probes if p.get("passed") is False]
+    failed_probes = [
+        p for p in live_probes if isinstance(p, dict) and p.get("passed") is False
+    ]
     if failed_probes:
         alerts.append(
             "FAILED_PRECONDITIONS: "
-            + ", ".join(f"{p.get('kind')}({p.get('target')}): {p.get('detail')}" for p in failed_probes)
+            + ", ".join(
+                f"{p.get('kind')}({p.get('target')}): {p.get('detail')}" for p in failed_probes
+            )
         )
 
-    dirty_diff_preview = ""
-    if current_wt.get("is_git") and drift["dirty_modified"]:
-        diff_proc = wt.git_run(
-            root, "diff", "--unified=1", "--", *drift["dirty_modified"][:5]
+    diff_preview = ""
+    if cwt.get("is_git") and drift["dirty_modified"]:
+        proc = wt.git_run(
+            resolved, "diff", "--unified=1", "--", *drift["dirty_modified"][:5]
         )
-        if diff_proc.returncode == 0 and diff_proc.stdout.strip():
-            dirty_diff_preview = schema.redact_secrets(diff_proc.stdout.strip())[:1400]
+        if proc.returncode == 0 and proc.stdout.strip():
+            diff_preview = schema.redact_secrets(proc.stdout.strip())[:1400]
 
-    boot_packet: dict[str, Any] = {
+    output = {
         "status": "DRIFT_OR_ALERT" if alerts else "READY",
         "alerts": alerts,
         "workspace_drift": {
-            "branch": current_wt["branch"],
-            "head_sha": current_wt["head_sha"],
-            "working_tree_state": current_wt["working_tree_state"],
+            "branch": cwt["branch"],
+            "head_sha": cwt["head_sha"],
+            "working_tree_state": cwt["working_tree_state"],
             "has_drift": drift["has_drift"],
             "commits_since_handoff": drift["commits_since_prev"],
             "dirty_added_since_handoff": drift["dirty_added"][:15],
             "dirty_modified_since_handoff": drift["dirty_modified"][:15],
             "dirty_deleted_since_handoff": drift["dirty_deleted"][:15],
             "dirty_cleared_since_handoff": drift["dirty_removed"][:15],
-            "dirty_diff_preview": dirty_diff_preview,
+            "dirty_diff_preview": diff_preview,
         },
         "goal": handoff.get("goal"),
         "constraints": handoff.get("constraints"),
         "decisions": handoff.get("decisions"),
         "work": handoff.get("work"),
-        "verifications": live_verifications,
         "pitfalls": handoff.get("pitfalls"),
         "open": handoff.get("open"),
+        "verifications": live_vers,
         "next": {
-            "first_action": (handoff.get("next") or {}).get("first_action"),
-            "acceptance": (handoff.get("next") or {}).get("acceptance"),
+            "first_action": nxt.get("first_action"),
+            "acceptance": nxt.get("acceptance"),
             "preconditions": live_probes,
             "preread": live_preread,
-            "remaining_steps": (handoff.get("next") or {}).get("remaining_steps"),
+            "remaining_steps": nxt.get("remaining_steps"),
         },
-        "project_doc_summary": {
-            "commands": (project_doc or {}).get("commands", []),
-            "invariants": (project_doc or {}).get("invariants", []),
-            "graduation_queue": (project_doc or {}).get("graduation_queue", []),
-        }
-        if project_doc
-        else None,
+        "project_doc_summary": (
+            {k: project_doc.get(k, []) for k in ("commands", "invariants", "graduation_queue")}
+            if project_doc
+            else None
+        ),
     }
-    print(json.dumps(boot_packet, ensure_ascii=False, indent=2))
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
-    """Audit .agent-handoff/project-doc.json & handoff.json for dead refs, bloat, and graduation."""
-    root = wt.resolve_root(root)
-    sdir = wt.state_dir(root)
-    handoff = _load_json(sdir / wt.HANDOFF_FILE)
-    doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
-
+    resolved = wt.resolve_root(root)
+    sd = wt.state_dir(resolved)
+    handoff = _load_json(sd / wt.HANDOFF_FILE)
+    doc = _load_json(sd / wt.PROJECT_DOC_FILE)
     if doc is None:
-        print(json.dumps({"status": "NO_PROJECT_DOC", "path": str(sdir / wt.PROJECT_DOC_FILE)}))
+        print(json.dumps({"status": "NO_PROJECT_DOC", "path": str(sd / wt.PROJECT_DOC_FILE)}))
         return 0
 
-    if prune_dead and handoff is not None:
+    if prune_dead:
         doc = _sync_project_doc(
-            root,
+            resolved,
             doc,
-            handoff,
+            handoff or {},
             None,
             resolved_constraints=[],
             resolved_pitfalls=[],
             resolved_decisions=[],
             prune_dead=True,
         )
-        _atomic_write_json(sdir / wt.PROJECT_DOC_FILE, doc)
+        _atomic_write_json(sd / wt.PROJECT_DOC_FILE, doc, durable=True)
 
-    d_report = schema.validate_project_doc(root, doc)
-    h_report = (
-        schema.validate_handoff(root, handoff)
-        if handoff is not None
-        else schema.ValidationReport()
+    doc_text = schema.serialize_compact(doc)
+    doc_bytes = len(doc_text.encode("utf-8"))
+    doc_report = schema.validate_project_doc(
+        resolved, doc, serialized_bytes=doc_bytes, serialized_text=doc_text
     )
-    out = {
-        "status": "OK" if (d_report.ok and h_report.ok) else "FAIL",
-        "project_doc_bytes": len(schema.serialize_compact(doc).encode("utf-8")),
-        "errors": d_report.errors + h_report.errors,
-        "warnings": d_report.warnings + h_report.warnings,
-        "graduation_queue": doc.get("graduation_queue") or [],
-        "pruned_dead": prune_dead,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if (d_report.ok and h_report.ok) else 1
+
+    if handoff is not None:
+        cwt = _open_workspace(resolved)[3] if _needs_worktree(handoff) else {}
+        handoff_report = schema.validate_handoff(
+            resolved,
+            handoff,
+            current_worktree_digest=cwt.get("worktree_digest"),
+            current_files=cwt.get("files"),
+        )
+    else:
+        handoff_report = schema.ValidationReport()
+
+    ok = doc_report.ok and handoff_report.ok
+    print(
+        json.dumps(
+            {
+                "status": "OK" if ok else "FAIL",
+                "project_doc_bytes": doc_bytes,
+                "errors": doc_report.errors + handoff_report.errors,
+                "warnings": doc_report.warnings + handoff_report.warnings,
+                "graduation_queue": doc.get("graduation_queue") or [],
+                "pruned_dead": prune_dead,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if ok else 1
 
 
 def cmd_validate(root: Path, *, strict: bool = False) -> int:
-    root = wt.resolve_root(root)
-    sdir = wt.state_dir(root)
-    handoff = _load_json(sdir / wt.HANDOFF_FILE)
+    resolved = wt.resolve_root(root)
+    sd = wt.state_dir(resolved)
+    handoff = _load_json(sd / wt.HANDOFF_FILE)
     if handoff is None:
-        print(f"FAIL: missing {sdir / wt.HANDOFF_FILE}")
+        print(f"FAIL: missing {sd / wt.HANDOFF_FILE}")
         return 1
-    current_wt = wt.capture_worktree(root)
-    h_rep = schema.validate_handoff(
-        root, handoff, current_worktree_digest=current_wt.get("worktree_digest")
+
+    cwt = _open_workspace(resolved)[3] if _needs_worktree(handoff) else {}
+    handoff_report = schema.validate_handoff(
+        resolved,
+        handoff,
+        current_worktree_digest=cwt.get("worktree_digest"),
+        current_files=cwt.get("files"),
     )
-    doc = _load_json(sdir / wt.PROJECT_DOC_FILE)
-    d_rep = schema.validate_project_doc(root, doc) if doc is not None else schema.ValidationReport()
-    for e in h_rep.errors + d_rep.errors:
-        print(f"ERROR: {e}")
-    for w in h_rep.warnings + d_rep.warnings:
-        print(f"WARNING: {w}")
-    code = 1 if (h_rep.exit_code(strict=strict) or d_rep.exit_code(strict=strict)) else 0
-    print(f"{'PASS' if code == 0 else 'FAIL'}: {sdir / wt.HANDOFF_FILE}")
+    doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    doc_report = (
+        schema.validate_project_doc(resolved, doc) if doc is not None else schema.ValidationReport()
+    )
+
+    for err in handoff_report.errors + doc_report.errors:
+        print(f"ERROR: {err}")
+    for warn in handoff_report.warnings + doc_report.warnings:
+        print(f"WARNING: {warn}")
+
+    code = 1 if (handoff_report.exit_code(strict=strict) or doc_report.exit_code(strict=strict)) else 0
+    print(f"{'PASS' if code == 0 else 'FAIL'}: {sd / wt.HANDOFF_FILE}")
     return code
 
 
 def cmd_inspect(root: Path) -> int:
-    """Backwards-compatible lightweight read-only inspect summary."""
     return cmd_harvest(root, None)
+
+
+def _get_parser() -> argparse.ArgumentParser:
+    global _PARSER
+    if _PARSER is None:
+        parser = argparse.ArgumentParser(description=__doc__)
+        sub = parser.add_subparsers(dest="mode", required=True)
+        subcommands = (
+            ("harvest", (("--transcript", {"type": Path, "default": None}),)),
+            (
+                "commit",
+                (
+                    ("--delta", {"type": str, "default": None}),
+                    ("--preview", {"action": "store_true"}),
+                    ("--strict", {"action": "store_true"}),
+                    ("--prune-dead", {"action": "store_true"}),
+                ),
+            ),
+            (
+                "resume",
+                (
+                    ("--no-inline-preread", {"action": "store_true"}),
+                    ("--no-probes", {"action": "store_true"}),
+                ),
+            ),
+            ("audit-docs", (("--prune-dead", {"action": "store_true"}),)),
+            ("validate", (("--strict", {"action": "store_true"}),)),
+            ("inspect", ()),
+        )
+        for name, opts in subcommands:
+            sp = sub.add_parser(name)
+            sp.add_argument("--root", type=Path, default=Path("."))
+            for flag, kwargs in opts:
+                sp.add_argument(flag, **kwargs)
+        _PARSER = parser
+    return _PARSER
 
 
 def main(argv: list[str] | None = None) -> int:
     schema.use_utf8_output()
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="mode", required=True)
-
-    p_harvest = sub.add_parser("harvest", help="Harvest deterministic workspace + transcript facts")
-    p_harvest.add_argument("--root", type=Path, default=Path("."))
-    p_harvest.add_argument("--transcript", type=Path, default=None)
-
-    p_commit = sub.add_parser("commit", help="Merge typed delta, run hard gates, save atomically")
-    p_commit.add_argument("--root", type=Path, default=Path("."))
-    p_commit.add_argument("--delta", type=str, default=None)
-    p_commit.add_argument("--preview", action="store_true")
-    p_commit.add_argument("--strict", action="store_true")
-    p_commit.add_argument("--prune-dead", action="store_true")
-
-    p_resume = sub.add_parser("resume", help="Emit single-command AI cold-start boot packet")
-    p_resume.add_argument("--root", type=Path, default=Path("."))
-    p_resume.add_argument("--no-inline-preread", action="store_true")
-    p_resume.add_argument("--no-probes", action="store_true")
-
-    p_audit = sub.add_parser("audit-docs", help="Audit AI project-doc.json and graduation queue")
-    p_audit.add_argument("--root", type=Path, default=Path("."))
-    p_audit.add_argument("--prune-dead", action="store_true")
-
-    p_val = sub.add_parser("validate", help="Validate saved handoff.json and project-doc.json")
-    p_val.add_argument("--root", type=Path, default=Path("."))
-    p_val.add_argument("--strict", action="store_true")
-
-    p_insp = sub.add_parser("inspect", help="Read-only alias for harvest without transcript")
-    p_insp.add_argument("--root", type=Path, default=Path("."))
-
-    args = parser.parse_args(argv)
+    args = _get_parser().parse_args(argv)
+    dispatch = {
+        "harvest": lambda: cmd_harvest(args.root, args.transcript),
+        "commit": lambda: cmd_commit(
+            args.root,
+            args.delta,
+            preview=args.preview,
+            strict=args.strict,
+            prune_dead=args.prune_dead,
+        ),
+        "resume": lambda: cmd_resume(
+            args.root,
+            inline_preread=not args.no_inline_preread,
+            run_probes=not args.no_probes,
+        ),
+        "audit-docs": lambda: cmd_audit_docs(args.root, prune_dead=args.prune_dead),
+        "validate": lambda: cmd_validate(args.root, strict=args.strict),
+        "inspect": lambda: cmd_inspect(args.root),
+    }
     try:
-        if args.mode == "harvest":
-            return cmd_harvest(args.root, args.transcript)
-        if args.mode == "commit":
-            return cmd_commit(
-                args.root,
-                args.delta,
-                preview=args.preview,
-                strict=args.strict,
-                prune_dead=args.prune_dead,
-            )
-        if args.mode == "resume":
-            return cmd_resume(
-                args.root,
-                inline_preread=not args.no_inline_preread,
-                run_probes=not args.no_probes,
-            )
-        if args.mode == "audit-docs":
-            return cmd_audit_docs(args.root, prune_dead=args.prune_dead)
-        if args.mode == "validate":
-            return cmd_validate(args.root, strict=args.strict)
-        return cmd_inspect(args.root)
+        return dispatch[args.mode]()
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"FAIL: {exc}")
         return 1
