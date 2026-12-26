@@ -8,11 +8,14 @@ import json
 import os
 import re
 import sys
-import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+import checkpoint_store as store
+import evidence_cache as evidence
 import handoff_schema as schema
+from checkpoint_store import atomic_write_bytes as _atomic_write_bytes
 import transcript_harvester as harvester
 import worktree_tracker as wt
 
@@ -33,58 +36,42 @@ _GRADUATION_ENFORCEMENTS = {"lint_candidate", "test_candidate", "type_candidate"
 _MERGE_SPECS = (
     ("constraints", "all", {"source": "user", "enforcement": "irreducible"}),
     ("decisions", "all", {"scope": "task", "status": "active", "affected_paths": []}),
-    ("work", "unverified_only", {"files": []}),
+    ("work", "all", {"files": []}),
     ("pitfalls", "all", {"scope": "task", "enforcement": "irreducible"}),
     ("open", "all", {"blocks_next": False}),
 )
 
 _PARSER: argparse.ArgumentParser | None = None
-_SNAP_CACHE: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
 
 
-def _load_json(path: Path) -> dict[str, Any] | None:
-    try:
-        with open(path, "rb") as fh:
-            data = json.loads(fh.read())
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
-
-
-def _load_snapshot(path: Path) -> tuple[dict[str, Any] | None, int | None]:
-    try:
-        st = path.stat()
-        key = str(path)
-        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        cached = _SNAP_CACHE.get(key)
-        if cached is not None and cached[:3] == sig:
-            return cached[3], st.st_mtime_ns
-        t0 = time.time_ns()
-        with open(path, "rb") as fh:
-            data = json.loads(fh.read())
-        if isinstance(data, dict):
-            if st.st_mtime_ns < t0 - 50_000_000:
-                if len(_SNAP_CACHE) > 16:
-                    _SNAP_CACHE.clear()
-                _SNAP_CACHE[key] = (*sig, data)
-            return data, st.st_mtime_ns
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        pass
-    return None, None
-
-
-def _open_workspace(
-    root: Path,
-) -> tuple[Path, Path, dict[str, Any] | None, dict[str, Any]]:
+def _open_workspace(root: Path) -> tuple[Path, Path, store.Checkpoint, dict[str, Any]]:
     resolved = wt.resolve_root(root)
     sd = wt.state_dir(resolved)
-    prev_snap, snap_mtime = _load_snapshot(sd / wt.SNAPSHOT_FILE)
+    state = store.load(sd)
     current = wt.capture_worktree(
-        resolved,
-        prev_snapshot=prev_snap,
-        snapshot_mtime_ns=snap_mtime,
+        resolved, prev_snapshot=state.snapshot, snapshot_mtime_ns=state.snapshot_mtime,
     )
-    return resolved, sd, prev_snap, current
+    return resolved, sd, state, current
+
+
+def _remove_consumed_delta(path: Path, original: bytes, identity: tuple[int, int]) -> str | None:
+    """Move before unlinking so a concurrent replacement is never blindly deleted."""
+    moved = path.with_name(f".delta.{uuid.uuid4().hex}.json")
+    try:
+        if store.read_bytes(path) != original:
+            return "DRAFT_CHANGED: a different delta was left untouched"
+        os.replace(path, moved)
+        st = moved.stat()
+        if (st.st_ino, st.st_mtime_ns) == identity and moved.read_bytes() == original:
+            moved.unlink()
+            return None
+        # Restore without clobbering another writer's even newer draft.
+        os.link(moved, path)
+        moved.unlink()
+        return "DRAFT_CHANGED: retained the newer delta"
+    except (OSError, store.StateError):
+        retained = moved.name if moved.exists() else path.name
+        return f"DRAFT_RETAINED: check {retained} before retrying"
 
 
 def _needs_worktree(handoff: dict[str, Any] | None) -> bool:
@@ -102,35 +89,6 @@ def _needs_worktree(handoff: dict[str, Any] | None) -> bool:
         ):
             return True
     return False
-
-
-def _atomic_write_bytes(path: Path, payload: bytes, *, durable: bool = True) -> None:
-    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.perf_counter_ns()}"
-    done = False
-    try:
-        try:
-            fh = open(tmp_path, "wb")
-        except FileNotFoundError:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(tmp_path, "wb")
-        with fh:
-            fh.write(payload)
-            fh.flush()
-            if durable:
-                os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        done = True
-    finally:
-        if not done:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
-def _atomic_write_json(path: Path, data: dict[str, Any], *, durable: bool = True) -> None:
-    payload = schema.serialize_compact(data).encode("utf-8")
-    _atomic_write_bytes(path, payload, durable=durable)
 
 
 def _infer_role(cmd: str) -> str:
@@ -162,7 +120,7 @@ def _build_graduation_queue(handoff: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             enf = item.get("enforcement", "irreducible")
             cc = schema.safe_int(item.get("carry_count", 0))
-            eligible = enf in _GRADUATION_ENFORCEMENTS or (
+            eligible = (isinstance(enf, str) and enf in _GRADUATION_ENFORCEMENTS) or (
                 cc >= 2 and (source == "pitfall" or not item.get("long_running"))
             )
             if eligible:
@@ -297,6 +255,8 @@ def _sync_project_doc(
         if (
             isinstance(ver, dict)
             and ver.get("status") == "verified"
+            and ver.get("freshness") == "valid"
+            and ver.get("grounding") in ("recorded", "transcript")
             and ver.get("cmd")
             and type(ver.get("exit_code")) is int
             and ver["exit_code"] == 0
@@ -327,7 +287,7 @@ def _sync_project_doc(
         c
         for c in cmd_map.values()
         if c.get("id") not in dropped_cmds and c.get("cmd") not in dropped_cmds
-    ][: schema.MAX_COMMANDS]
+    ]
 
     mod_map: dict[str, dict[str, Any]] = {}
     for mod in _list_field(base, "modules"):
@@ -425,17 +385,31 @@ def _sync_project_doc(
         "updated_at": schema.now_iso(),
         "root_rules_files": rules,
         "commands": commands,
-        "modules": modules[: schema.MAX_MODULES],
+        "modules": modules,
         "invariants": invariants,
-        "decisions": decisions[: schema.MAX_REPO_DECISIONS],
+        "decisions": decisions,
         "graduation_queue": _build_graduation_queue(handoff),
     }
 
 
+def _storage_notices(root: Path, workspace: dict[str, Any]) -> list[str]:
+    if not workspace.get("is_git"):
+        return []
+    paths = [f"{wt.STATE_DIR}/{name}" for name in (
+        *store.GROUP, wt.EVIDENCE_CACHE_FILE, wt.DELTA_FILE, store.LOCK, store.JOURNAL,
+    )]
+    result = wt.git_run(root, "check-ignore", "--", *paths)
+    if result.returncode not in {0, 1}:
+        return ["GIT_VISIBILITY_UNKNOWN: check whether local handoff state can be staged"]
+    if set(paths).difference(result.stdout.splitlines()):
+        return ["GIT_VISIBLE_STATE: some .agent-handoff files may be staged. "
+                "Consider a local .git/info/exclude entry if the state should stay private."]
+    return []
+
+
 def cmd_harvest(root: Path, transcript: Path | None) -> int:
-    resolved, sd, prev_snap, cwt = _open_workspace(root)
-    prev_h = _load_json(sd / wt.HANDOFF_FILE)
-    prev_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    resolved, sd, state, cwt = _open_workspace(root)
+    prev_h, prev_doc, prev_snap = state.handoff, state.doc, state.snapshot
     legacy = wt.parse_legacy_markdown(resolved / wt.LEGACY_HANDOFF_NAME) if prev_h is None else None
     prev_meta = (prev_h or {}).get("meta") or {}
 
@@ -455,31 +429,30 @@ def cmd_harvest(root: Path, transcript: Path | None) -> int:
         "user_directives": [],
         "edited_files_observed": [],
     }
-    cache_file = sd / wt.EVIDENCE_CACHE_FILE
+    cache = evidence.load(sd, state.revision) if transcript is None else None
     if transcript is not None:
         harvested = harvester.harvest_transcript(transcript, root=resolved)
-        _atomic_write_json(
-            cache_file,
-            {
-                "harvested_at": schema.now_iso(),
-                "transcript_harvested": True,
-                "transcript_name": harvested["transcript_name"],
-                "observed_checks": harvested["all_observed_checks_for_cache"],
-                "edited_files_observed": harvested["edited_files_observed"],
-            },
-            durable=False,
-        )
+        cache = evidence.save(sd, state.revision, transcript=harvested)
         tr_data = {k: v for k, v in harvested.items() if k != "all_observed_checks_for_cache"}
-    elif cache_file.exists():
-        try:
-            cache_file.unlink()
-        except OSError:
-            pass
+        if harvested["unparsed_wrappers"] or harvested["checks_without_exit_code"]:
+            tr_data["coverage_note"] = (
+                "Some calls could not be paired with an exit code. Use record-check for "
+                "authorized reruns or leave the work implemented_unverified."
+            )
+    if cache is not None:
+        tr_data["cached_checks"] = len(cache["observed_checks"])
+        tr_data["recorded_checks"] = [
+            {k: c.get(k) for k in ("check_id", "cmd", "exit_code", "timestamp")}
+            for c in cache["observed_checks"] if c.get("recorded")
+        ][-12:]
 
     output = {
+        "base_revision": state.revision,
+        "evidence_id": (cache or {}).get("evidence_id"),
         "project_root": str(resolved),
         "root_rules_files": schema.root_rule_files(resolved),
         "has_previous_handoff": prev_h is not None,
+        "notices": _storage_notices(resolved, cwt) if prev_h is None else [],
         "previous_handoff": prev_h,
         "previous_project_doc": prev_doc,
         "legacy_markdown_handoff": legacy,
@@ -504,18 +477,29 @@ def cmd_commit(
     preview: bool = False,
     strict: bool = False,
     prune_dead: bool = False,
+    as_json: bool = False,
 ) -> int:
-    resolved, sd, prev_snap, cwt = _open_workspace(root)
+    resolved, sd, state, cwt = _open_workspace(root)
+    prev_h, prev_doc, prev_snap = state.handoff, state.doc, state.snapshot
     default_delta = sd / wt.DELTA_FILE
     used_default = delta_path is None
 
+    draft_identity = None
+    draft_bytes = b""
     if delta_path == "-":
-        raw = sys.stdin.read()
+        raw = (sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer")
+               else sys.stdin.read())
     else:
         src = default_delta if used_default else Path(delta_path).expanduser().resolve()
         if not src.is_file():
             raise ValueError(f"delta file not found: {src}")
-        raw = src.read_text(encoding="utf-8")
+        if used_default:
+            stat = src.stat()
+            draft_identity = (stat.st_ino, stat.st_mtime_ns)
+            draft_bytes = store.read_bytes(src) or b""
+        else:
+            draft_bytes = src.read_bytes()
+        raw = draft_bytes.decode("utf-8-sig")
 
     try:
         delta = json.loads(raw)
@@ -524,9 +508,12 @@ def cmd_commit(
     if not isinstance(delta, dict):
         raise ValueError("delta root must be a JSON object")
 
-    prev_h = _load_json(sd / wt.HANDOFF_FILE)
-    prev_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
-    ev_cache = _load_json(sd / wt.EVIDENCE_CACHE_FILE)
+    if delta.get("base_revision", state.revision) != state.revision:
+        raise store.StateError("REVISION_CONFLICT: harvest again and rebase the delta")
+    ev_cache = evidence.load(sd, state.revision)
+    evidence_id = (ev_cache or {}).get("evidence_id")
+    if delta.get("evidence_id", evidence_id) != evidence_id:
+        raise store.StateError("EVIDENCE_CONFLICT: command observations changed. Inspect again.")
     prev_meta = (prev_h or {}).get("meta") or {}
 
     drift = wt.diff_worktree(
@@ -540,9 +527,20 @@ def cmd_commit(
 
     delta_errors = [
         f"delta.{field} must be an object"
-        for field in ("upsert", "resolve")
+        for field in ("upsert", "resolve", "goal", "next", "project_doc")
         if delta.get(field) is not None and not isinstance(delta[field], dict)
     ]
+    doc_delta = delta.get("project_doc")
+    if isinstance(doc_delta, dict):
+        for field in ("drop_commands", "drop_modules", "drop_invariants", "drop_decisions"):
+            items = doc_delta.get(field, [])
+            if not isinstance(items, list) or not all(isinstance(v, str) and v.strip() for v in items):
+                raise ValueError(f"project_doc.{field} requires a list of strings")
+        for field, key in (("commands", "cmd"), ("modules", "path"), ("invariants", "id")):
+            items = doc_delta.get(field, [])
+            if not isinstance(items, list) or not all(isinstance(v, dict) and
+                isinstance(v.get(key), str) and v[key].strip() for v in items):
+                raise ValueError(f"project_doc.{field} requires objects with a {key}")
     upsert = delta["upsert"] if isinstance(delta.get("upsert"), dict) else {}
     resolve = delta["resolve"] if isinstance(delta.get("resolve"), dict) else {}
     prev_obj = prev_h or {}
@@ -591,6 +589,7 @@ def cmd_commit(
     freshness_map: dict[str, tuple[str, list[str]]] = {}
     cur_files = cwt.get("files") or {}
 
+    extra_warnings: list[str] = []
     for ver in verifications:
         vid = str(ver.get("id", "")).strip()
         if vid in up_ver_map or vid not in prev_ver_ids:
@@ -601,22 +600,19 @@ def cmd_commit(
                 if key not in fresh_input:
                     ver.pop(key, None)
 
+            if "cmd" in fresh_input and "status" not in fresh_input:
+                ver["status"] = "verified"
+            recorded_hashes: dict[str, str] = {}
             declared_grounding = fresh_input.get("grounding")
-            if declared_grounding in {"inherited", "transcript"}:
+            if declared_grounding in ("inherited", "transcript", "recorded", "live_probe"):
                 delta_errors.append(
                     f"verifications[{vid}] cannot self-declare grounding={declared_grounding!r}"
-                )
-            elif (
-                tr_harvested
-                and declared_grounding == "live_probe"
-                and str(ver.get("cmd", "")).strip()
-            ):
-                delta_errors.append(
-                    f"verifications[{vid}] cannot bypass transcript with live_probe"
                 )
 
             ver.setdefault("checked_at", schema.now_iso())
             cmd = str(ver.get("cmd", "")).strip()
+            if ver.get("grounding") == "external_manual" and cmd:
+                delta_errors.append(f"verifications[{vid}] manual evidence cannot attest a command")
             if tr_harvested and cmd and ver.get("grounding") != "external_manual":
                 matched = harvester.match_command_in_checks(cmd, obs_checks)
                 if matched is not None:
@@ -624,8 +620,16 @@ def cmd_commit(
                     ver["transcript_latest_exit_code"] = matched_ec
                     if type(matched_ec) is int and matched_ec == 0:
                         ver["transcript_check_id"] = matched["check_id"]
-                        ver["grounding"] = "transcript"
+                        ver["grounding"] = "recorded" if matched.get("recorded") else "transcript"
                         ver["exit_code"] = 0
+                        if matched.get("recorded") and matched.get("watched_hashes"):
+                            recorded_hashes = matched["watched_hashes"]
+                            requested = fresh_input.get("watched_paths")
+                            if isinstance(requested, list) and {
+                                wt.norm_rel(str(p)) for p in requested
+                            } != set(recorded_hashes):
+                                delta_errors.append(f"verifications[{vid}] differs from recorded --watch paths")
+                            ver["watched_paths"] = list(recorded_hashes)
                         if matched.get("timestamp"):
                             ver["checked_at"] = matched["timestamp"]
                         if matched.get("edited_after_check"):
@@ -634,7 +638,10 @@ def cmd_commit(
                             if isinstance(wp, list) and wp:
                                 watched_norm = {wt.norm_rel(str(p)) for p in wp}
                                 overlap = [
-                                    f for f in after_files if wt.norm_rel(f) in watched_norm
+                                    f for f in after_files if any(
+                                        p == "." or wt.norm_rel(f) == p or wt.norm_rel(f).startswith(p + "/")
+                                        for p in watched_norm
+                                    )
                                 ]
                                 if overlap:
                                     ver["edited_after_check"] = True
@@ -649,10 +656,21 @@ def cmd_commit(
 
             wp = ver.get("watched_paths")
             has_wp = isinstance(wp, list) and bool(wp)
+            if wp is not None and (not isinstance(wp, list) or not all(
+                    isinstance(p, str) and p.strip() for p in wp)):
+                delta_errors.append(f"verifications[{vid}].watched_paths must be a list of paths")
             if has_wp:
                 targets = [str(p) for p in wp]
             elif ver.get("inspected_path"):
                 targets = [str(ver["inspected_path"])]
+            elif ver.get("grounding") == "external_manual":
+                targets = []
+                for path in _list_field(ver, "inspected_artifacts"):
+                    if not isinstance(path, str):
+                        continue
+                    local, err = wt.safe_resolve_child(resolved, path)
+                    if local is not None and not err and local.is_file():
+                        targets.append(path)
             else:
                 targets = touched
 
@@ -661,15 +679,35 @@ def cmd_commit(
                 watched_hashes["__worktree__"] = cwt["worktree_digest"]
             for target in targets:
                 norm_t = wt.norm_rel(target)
-                if norm_t in cur_files:
+                if norm_t in cur_files and not has_wp and not ver.get("inspected_path"):
                     watched_hashes[norm_t] = cur_files[norm_t].get("digest", "missing")
                 else:
                     res, err = wt.safe_resolve_child(resolved, target)
                     if res is not None and not err:
-                        watched_hashes[norm_t] = wt.file_fingerprint(res).get("digest", "missing")
-            ver["watched_hashes"] = watched_hashes
-        elif ver.get("grounding") == "self_reported":
-            ver["grounding"] = "inherited"
+                        fp = wt.file_fingerprint(res)
+                        if fp["kind"] == "error" or (has_wp and fp["kind"] == "missing" and norm_t not in cur_files):
+                            delta_errors.append(f"verifications[{vid}] cannot watch {target!r}")
+                        watched_hashes[norm_t] = fp["digest"]
+                    else:
+                        delta_errors.append(f"verifications[{vid}] invalid watch: {err}")
+            # Preserve what actually passed, even if the file changed before this commit.
+            ver["watched_hashes"] = recorded_hashes or watched_hashes
+        elif tr_harvested and ver.get("cmd"):
+            latest = harvester.match_command_in_checks(str(ver["cmd"]), obs_checks)
+            if latest is not None and latest.get("exit_code") != 0:
+                ver["transcript_contradicted"] = True
+                ver["transcript_latest_exit_code"] = latest.get("exit_code")
+                ver["status"] = "stale"
+                extra_warnings.append(f"STALE_CHECK: {vid} was contradicted by a later result")
+
+        if (ver.get("status") == "verified" and ver.get("cmd")
+                and ver.get("grounding") in ("self_reported", "inherited")
+                and type(ver.get("exit_code")) is int and ver["exit_code"] == 0
+                and str(ver.get("evidence", "")).strip()
+                and not schema.WEAK_EVIDENCE_RE.match(str(ver["evidence"]).strip())
+                and not (tr_harvested and vid in up_ver_map)):
+            ver["status"] = "implemented_unverified"
+            extra_warnings.append(f"UNOBSERVED_CHECK: {vid} needs a transcript or record-check")
 
         freshness, reasons = schema.check_watched_freshness(
             resolved,
@@ -683,6 +721,17 @@ def cmd_commit(
             ver["stale_reasons"] = reasons
         else:
             ver.pop("stale_reasons", None)
+
+    for work in merged["work"]:
+        ids = work.get("verification_ids")
+        if ids is not None and (not isinstance(ids, list)
+                                or not all(isinstance(i, str) and i for i in ids)):
+            delta_errors.append(f"work[{work['id']}].verification_ids must be a list of IDs")
+    extra_warnings.extend(schema.reconcile_work(merged["work"], verifications))
+    updated_work = {str(w.get("id", "")).strip() for w in _list_field(upsert, "work")
+                    if isinstance(w, dict)}
+    merged["work"] = [w for w in merged["work"]
+                      if w.get("status") != "verified" or w["id"] in updated_work]
 
     goal = {
         "scope_changes": [],
@@ -731,6 +780,7 @@ def cmd_commit(
     composed = {
         "meta": {
             "schema": schema.HANDOFF_SCHEMA_VERSION,
+            "checkpoint_version": 1,
             "updated_at": schema.now_iso(),
             "session_scope": str(
                 delta.get("session_scope") or prev_meta.get("session_scope") or ""
@@ -781,6 +831,10 @@ def cmd_commit(
         prune_dead=prune_dead,
         root_rules=root_rules,
     )
+    if prev_doc and {k: v for k, v in prev_doc.items() if k != "updated_at"} == {
+        k: v for k, v in project_doc.items() if k != "updated_at"
+    }:
+        project_doc = prev_doc
     doc_text = schema.serialize_compact(project_doc)
     doc_bytes = doc_text.encode("utf-8")
     doc_report = schema.validate_project_doc(
@@ -791,71 +845,75 @@ def cmd_commit(
     )
 
     errors = delta_errors + handoff_report.errors + doc_report.errors
-    warnings = handoff_report.warnings + doc_report.warnings
-    for err in errors:
-        print(f"ERROR: {err}")
-    for warn in warnings:
-        print(f"WARNING: {warn}")
-
+    warnings = extra_warnings + handoff_report.warnings + doc_report.warnings
+    notices = _storage_notices(resolved, cwt) if prev_h is None else []
+    errors = [schema.redact_secrets(message) for message in errors]
+    warnings = [schema.redact_secrets(message) for message in warnings]
     failed = bool(errors) or (strict and bool(warnings))
+    sizes = {
+        "handoff_bytes": len(handoff_bytes),
+        "project_doc_bytes": len(doc_bytes),
+        "handoff_remaining": schema.HANDOFF_MAX_BYTES - len(handoff_bytes),
+        "project_doc_remaining": schema.PROJECT_DOC_MAX_BYTES - len(doc_bytes),
+    }
     if preview or failed:
         label = "FAIL" if failed else "PREVIEW_OK"
-        print(
-            f"{label}: handoff={len(handoff_bytes)}B project_doc={len(doc_bytes)}B "
-            f"errors={len(errors)} warnings={len(warnings)}"
-        )
+        if as_json:
+            print(json.dumps({"status": label, **sizes, "errors": errors, "warnings": warnings,
+                              "notices": notices},
+                             ensure_ascii=False))
+        else:
+            for err in errors:
+                print(f"ERROR: {err}")
+            for warn in warnings:
+                print(f"WARNING: {warn}")
+            print(f"{label}: handoff={len(handoff_bytes)}B project_doc={len(doc_bytes)}B "
+                  f"errors={len(errors)} warnings={len(warnings)}")
         return 1 if failed else 0
-
-    _atomic_write_bytes(sd / wt.HANDOFF_FILE, handoff_bytes, durable=True)
-    doc_changed = prev_doc is None or {
-        k: v for k, v in prev_doc.items() if k != "updated_at"
-    } != {k: v for k, v in project_doc.items() if k != "updated_at"}
-    if doc_changed:
-        _atomic_write_bytes(sd / wt.PROJECT_DOC_FILE, doc_bytes, durable=True)
 
     snap_body = {
         k: cwt[k]
         for k in ("branch", "head_sha", "worktree_digest", "files", "head_tree_sha", "index_mtime_ns")
         if cwt.get(k) is not None
     }
-    snap_changed = prev_snap is None or {
+    if prev_snap is not None and {
         k: v for k, v in prev_snap.items() if k != "captured_at"
-    } != snap_body
-    if snap_changed:
-        _atomic_write_json(
-            sd / wt.SNAPSHOT_FILE,
-            {"captured_at": composed["meta"]["updated_at"], **snap_body},
-            durable=False,
-        )
+    } == snap_body:
+        snapshot = prev_snap
+    else:
+        snapshot = {"captured_at": composed["meta"]["updated_at"], **snap_body}
 
-    if used_default and default_delta.is_file():
-        try:
-            default_delta.unlink()
-        except OSError:
-            pass
+    with store.writer(sd, state.revision) as prior:
+        if evidence.load(sd, state.revision) != ev_cache:
+            raise store.StateError("EVIDENCE_CONFLICT: observations changed during validation")
+        if used_default and store.read_bytes(default_delta) != draft_bytes:
+            raise store.StateError("DRAFT_CHANGED: re-read the draft before committing")
+        revision = store.publish(sd, prior, {
+            wt.HANDOFF_FILE: handoff_bytes,
+            wt.PROJECT_DOC_FILE: doc_bytes,
+            wt.SNAPSHOT_FILE: schema.serialize_compact(snapshot).encode(),
+        }, write=_atomic_write_bytes)
+        if draft_identity is not None:
+            warning = _remove_consumed_delta(default_delta, draft_bytes, draft_identity)
+            if warning:
+                warnings.append(warning)
 
-    print(
-        json.dumps(
-            {
-                "status": "SAVED",
-                "handoff_path": str(sd / wt.HANDOFF_FILE),
-                "handoff_bytes": len(handoff_bytes),
-                "project_doc_path": str(sd / wt.PROJECT_DOC_FILE),
-                "project_doc_bytes": len(doc_bytes),
-                "warnings": warnings,
-                "graduation_queue": project_doc.get("graduation_queue") or [],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    print(json.dumps({
+        "status": "SAVED",
+        "revision": revision,
+        "notices": notices,
+        "handoff_path": str(sd / wt.HANDOFF_FILE),
+        "project_doc_path": str(sd / wt.PROJECT_DOC_FILE),
+        **sizes,
+        "warnings": warnings,
+        "graduation_queue": project_doc.get("graduation_queue") or [],
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = True) -> int:
-    resolved, sd, prev_snap, cwt = _open_workspace(root)
-    handoff = _load_json(sd / wt.HANDOFF_FILE)
-    project_doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    resolved, sd, state, cwt = _open_workspace(root)
+    handoff, project_doc, prev_snap = state.handoff, state.doc, state.snapshot
 
     if handoff is None:
         legacy = wt.parse_legacy_markdown(resolved / wt.LEGACY_HANDOFF_NAME)
@@ -892,6 +950,7 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
     )
 
     live_vers: list[dict[str, Any]] = []
+    linkage_checks: list[dict[str, Any]] = []
     stale_count = 0
     for ver in handoff["verifications"] if isinstance(handoff.get("verifications"), list) else ():
         if not isinstance(ver, dict):
@@ -916,6 +975,11 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
         }
         if reasons:
             entry["stale_reasons"] = reasons
+        if (ver.get("status") == "verified" and ver.get("cmd")
+                and ver.get("grounding") in (None, "self_reported", "inherited", "live_probe")):
+            entry["status"] = "implemented_unverified"
+            entry["freshness"] = "implemented_unverified"
+        linkage_checks.append({**ver, **entry})
         live_vers.append(entry)
 
     nxt = handoff["next"] if isinstance(handoff.get("next"), dict) else {}
@@ -925,7 +989,8 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
         if not isinstance(pr, dict):
             continue
         rel = wt.norm_rel(str(pr.get("path", "")))
-        info = wt.read_slice_info(resolved, rel, pr.get("lines"), max_inline_chars=1600)
+        info = wt.read_slice_info(resolved, rel, pr.get("lines"), max_inline_chars=1600,
+                                  redact=schema.redact_secrets)
         entry = {"path": rel, "lines": pr.get("lines"), "reason": pr.get("reason")}
         if info["status"] != "ok":
             entry["integrity"] = info["status"].upper()
@@ -954,7 +1019,18 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
         for p in preconditions
     ]
 
-    alerts: list[str] = []
+    live_work = [dict(w) for w in handoff["work"]]
+    alerts = schema.reconcile_work(live_work, linkage_checks)
+    if meta.get("head_sha") != wt.NO_GIT and not cwt.get("is_git"):
+        alerts.append("GIT_BASELINE_UNAVAILABLE: cannot compare the saved Git workspace")
+    elif meta.get("head_sha") == wt.NO_GIT and cwt.get("is_git"):
+        alerts.append("GIT_BASELINE_UNAVAILABLE: the previous handoff was outside Git")
+    elif meta.get("head_sha") != cwt["head_sha"] and "unborn" in (meta.get("head_sha"), cwt["head_sha"]):
+        alerts.append("HEAD_DRIFT: changed to or from an unborn branch")
+    if any(fp.get("kind") == "error" for fp in cur_files.values()):
+        alerts.append("INCOMPLETE_WORKTREE: unreadable dirty paths")
+    if drift["scope_changed"]:
+        alerts.append(f"SCOPE_DRIFT: {drift['scope_change']}")
     if drift["branch_changed"]:
         alerts.append(f"BRANCH_DRIFT: {drift.get('branch_change')}")
     if drift["head_changed"]:
@@ -984,6 +1060,9 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
         for p in live_preread
         if p.get("integrity") not in {"VALID", "MODIFIED_SINCE_HANDOFF"}
     ]
+    changed_pr = [p["path"] for p in live_preread if p["integrity"] == "MODIFIED_SINCE_HANDOFF"]
+    if changed_pr:
+        alerts.append(f"MODIFIED_PREREAD: {', '.join(changed_pr)}")
     if broken_pr:
         alerts.append(f"BROKEN_PREREAD: {', '.join(broken_pr)}")
     failed_probes = [
@@ -1000,13 +1079,14 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
     diff_preview = ""
     if cwt.get("is_git") and drift["dirty_modified"]:
         proc = wt.git_run(
-            resolved, "diff", "--unified=1", "--", *drift["dirty_modified"][:5]
+            resolved, "diff", "--no-ext-diff", "--unified=1", "--", *drift["dirty_modified"][:5]
         )
         if proc.returncode == 0 and proc.stdout.strip():
             diff_preview = schema.redact_secrets(proc.stdout.strip())[:1400]
 
     output = {
         "status": "DRIFT_OR_ALERT" if alerts else "READY",
+        "base_revision": state.revision,
         "alerts": alerts,
         "workspace_drift": {
             "branch": cwt["branch"],
@@ -1023,7 +1103,7 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
         "goal": handoff.get("goal"),
         "constraints": handoff.get("constraints"),
         "decisions": handoff.get("decisions"),
-        "work": handoff.get("work"),
+        "work": live_work,
         "pitfalls": handoff.get("pitfalls"),
         "open": handoff.get("open"),
         "verifications": live_vers,
@@ -1047,8 +1127,8 @@ def cmd_resume(root: Path, *, inline_preread: bool = True, run_probes: bool = Tr
 def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
     resolved = wt.resolve_root(root)
     sd = wt.state_dir(resolved)
-    handoff = _load_json(sd / wt.HANDOFF_FILE)
-    doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    state = store.load(sd)
+    handoff, doc = state.handoff, state.doc
     if doc is None:
         print(json.dumps({"status": "NO_PROJECT_DOC", "path": str(sd / wt.PROJECT_DOC_FILE)}))
         return 0
@@ -1064,7 +1144,6 @@ def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
             resolved_decisions=[],
             prune_dead=True,
         )
-        _atomic_write_json(sd / wt.PROJECT_DOC_FILE, doc, durable=True)
 
     doc_text = schema.serialize_compact(doc)
     doc_bytes = len(doc_text.encode("utf-8"))
@@ -1084,6 +1163,10 @@ def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
         handoff_report = schema.ValidationReport()
 
     ok = doc_report.ok and handoff_report.ok
+    if ok and prune_dead:
+        with store.writer(sd, state.revision) as prior:
+            store.publish(sd, prior, {wt.PROJECT_DOC_FILE: doc_text.encode()},
+                          write=_atomic_write_bytes)
     print(
         json.dumps(
             {
@@ -1092,7 +1175,7 @@ def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
                 "errors": doc_report.errors + handoff_report.errors,
                 "warnings": doc_report.warnings + handoff_report.warnings,
                 "graduation_queue": doc.get("graduation_queue") or [],
-                "pruned_dead": prune_dead,
+                "pruned_dead": ok and prune_dead,
             },
             ensure_ascii=False,
             indent=2,
@@ -1104,7 +1187,8 @@ def cmd_audit_docs(root: Path, *, prune_dead: bool = False) -> int:
 def cmd_validate(root: Path, *, strict: bool = False) -> int:
     resolved = wt.resolve_root(root)
     sd = wt.state_dir(resolved)
-    handoff = _load_json(sd / wt.HANDOFF_FILE)
+    state = store.load(sd)
+    handoff = state.handoff
     if handoff is None:
         print(f"FAIL: missing {sd / wt.HANDOFF_FILE}")
         return 1
@@ -1116,7 +1200,7 @@ def cmd_validate(root: Path, *, strict: bool = False) -> int:
         current_worktree_digest=cwt.get("worktree_digest"),
         current_files=cwt.get("files"),
     )
-    doc = _load_json(sd / wt.PROJECT_DOC_FILE)
+    doc = state.doc
     doc_report = (
         schema.validate_project_doc(resolved, doc) if doc is not None else schema.ValidationReport()
     )
@@ -1129,6 +1213,18 @@ def cmd_validate(root: Path, *, strict: bool = False) -> int:
     code = 1 if (handoff_report.exit_code(strict=strict) or doc_report.exit_code(strict=strict)) else 0
     print(f"{'PASS' if code == 0 else 'FAIL'}: {sd / wt.HANDOFF_FILE}")
     return code
+
+
+def cmd_record(root: Path, command: list[str], watches: list[str]) -> int:
+    rc, data = evidence.record(wt.resolve_root(root), command, watches)
+    print(json.dumps(data, ensure_ascii=False))
+    return rc
+
+
+def cmd_recover(root: Path, apply: bool) -> int:
+    action = store.recover(wt.state_dir(wt.resolve_root(root)), apply)
+    print(json.dumps({"status": action, "applied": apply and action != "NO_PENDING_SAVE"}))
+    return 0
 
 
 def cmd_inspect(root: Path) -> int:
@@ -1147,6 +1243,7 @@ def _get_parser() -> argparse.ArgumentParser:
                 (
                     ("--delta", {"type": str, "default": None}),
                     ("--preview", {"action": "store_true"}),
+                    ("--json", {"action": "store_true"}),
                     ("--strict", {"action": "store_true"}),
                     ("--prune-dead", {"action": "store_true"}),
                 ),
@@ -1161,6 +1258,11 @@ def _get_parser() -> argparse.ArgumentParser:
             ("audit-docs", (("--prune-dead", {"action": "store_true"}),)),
             ("validate", (("--strict", {"action": "store_true"}),)),
             ("inspect", ()),
+            ("record-check", (
+                ("--watch", {"action": "append", "default": [], "metavar": "PATH"}),
+                ("command", {"nargs": argparse.REMAINDER}),
+            )),
+            ("recover", (("--apply", {"action": "store_true"}),)),
         )
         for name, opts in subcommands:
             sp = sub.add_parser(name)
@@ -1182,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
             preview=args.preview,
             strict=args.strict,
             prune_dead=args.prune_dead,
+            as_json=args.json,
         ),
         "resume": lambda: cmd_resume(
             args.root,
@@ -1191,11 +1294,22 @@ def main(argv: list[str] | None = None) -> int:
         "audit-docs": lambda: cmd_audit_docs(args.root, prune_dead=args.prune_dead),
         "validate": lambda: cmd_validate(args.root, strict=args.strict),
         "inspect": lambda: cmd_inspect(args.root),
+        "recover": lambda: cmd_recover(args.root, args.apply),
+        "record-check": lambda: cmd_record(args.root, args.command, args.watch),
     }
     try:
         return dispatch[args.mode]()
     except (OSError, ValueError, RuntimeError) as exc:
-        print(f"FAIL: {exc}")
+        message = schema.redact_secrets(str(exc))
+        if args.mode == "resume" and isinstance(exc, store.StateError):
+            print(json.dumps({"status": "DRIFT_OR_ALERT", "alerts": [message],
+                              "workspace_drift": {"has_drift": None}, "next": None,
+                              "verifications": [], "work": []}, ensure_ascii=False))
+            return 0
+        if getattr(args, "json", False) or args.mode in {"harvest", "inspect", "recover", "record-check"}:
+            print(json.dumps({"status": "FAIL", "errors": [message]}, ensure_ascii=False))
+        else:
+            print(f"FAIL: {message}")
         return 1
 
 

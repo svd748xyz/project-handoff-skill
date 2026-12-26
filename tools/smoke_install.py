@@ -74,7 +74,17 @@ def main() -> int:
             print("ERROR: expected has_previous_handoff=false on fresh workspace")
             return 1
 
+        check = _run(
+            [sys.executable, "-B", str(helper), "record-check", "--root", str(project),
+             "--", sys.executable, "-B", "main.py"], str(tmp_path),
+        )
+        if check.returncode or "ok" not in check.stderr:
+            print("ERROR: local command recording failed", check.stdout, check.stderr)
+            return 1
+        proof = json.loads(check.stdout)
         delta = {
+            "base_revision": proof["base_revision"],
+            "evidence_id": proof["evidence_id"],
             "session_scope": "isolated install smoke test",
             "goal": {"objective": "Verify isolated skill install", "phase": "Smoke test"},
             "upsert": {
@@ -83,7 +93,7 @@ def main() -> int:
                     {
                         "id": "V1",
                         "claim": "main.py runs cleanly",
-                        "cmd": "python main.py",
+                        "cmd": proof["cmd"],
                         "exit_code": 0,
                         "evidence": "printed ok",
                         "watched_paths": ["main.py"],

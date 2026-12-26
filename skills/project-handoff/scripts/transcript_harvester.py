@@ -12,6 +12,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import codex_events
 import handoff_schema as schema
 import worktree_tracker as wt
 
@@ -44,8 +45,6 @@ COUNT_SUMMARY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PASS_RE = re.compile(r"\bPASS(?:ED)?\b")
-_FAIL_RE = re.compile(r"\b(?:FAIL(?:ED)?|ERROR|REJECTED|EXCEPTION|TRACEBACK)\b", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _PY_B_RE = re.compile(r"\bpython3?\s+-B\s+")
 _PWSH_RE = re.compile(r"\bpwsh\s+-NoProfile\s+-File\s+", re.IGNORECASE)
@@ -131,20 +130,18 @@ def normalize_cmd(cmd: str) -> str:
     collapsed = _WS_RE.sub(" ", cmd.strip())
     collapsed = _PY_B_RE.sub("python ", collapsed)
     collapsed = _PWSH_RE.sub("pwsh ", collapsed)
-    return collapsed.casefold()
+    return collapsed
 
 
 def _extract_exit_code(output: str, status: str = "", is_error: bool = False) -> int | None:
+    if status.upper() == "ERROR" or is_error:
+        return 1
     match = EXIT_CODE_RE.search(output)
     if match:
         try:
             return int(match.group(1))
         except ValueError:
             pass
-    if status.upper() == "ERROR" or is_error:
-        return 1
-    if _PASS_RE.search(output) and not _FAIL_RE.search(output):
-        return 0
     return None
 
 
@@ -287,6 +284,9 @@ def harvest_transcript(
     malformed = 0
 
     pending_calls: dict[str, tuple[str, dict[str, Any], str]] = {}
+    codex_calls: dict[str, tuple[str, dict[str, Any], str, bool]] = {}
+    running: dict[str, tuple[str, dict[str, Any], str, bool]] = {}
+    wrapped_count = unparsed_count = 0
     pending_bg_tasks: dict[str, list[dict[str, Any]]] = {}
     ag_queue: deque[tuple[str, dict[str, Any], str] | None] = deque()
 
@@ -299,6 +299,7 @@ def harvest_transcript(
         status: str = "",
         is_error: bool = False,
         default_ok: bool = False,
+        codex_exit: tuple[int | None] | None = None,
     ) -> None:
         if tool_name in EDIT_TOOL_NAMES and status != "ERROR" and not is_error:
             for edit_path in _extract_edit_paths(tool_name, args):
@@ -329,6 +330,17 @@ def harvest_transcript(
                 output_cache[out_key] = cached_out
 
         exit_code, summary, bg_task_id = cached_out
+        if codex_exit is not None:
+            exit_code, bg_task_id = codex_exit[0], None
+        workdir = args.get("workdir") or args.get("cwd")
+        if root is not None and isinstance(workdir, str) and workdir:
+            try:
+                same_root = (root / workdir).resolve() == root
+            except (OSError, ValueError):
+                same_root = False
+            if not same_root:
+                exit_code, bg_task_id = None, None
+                summary = "Different working directory, verify separately"
         for cmd in cmds:
             cached_cmd = cmd_cache.get(cmd)
             if cached_cmd is None:
@@ -448,25 +460,60 @@ def harvest_transcript(
             elif rec_type == "response_item" and isinstance(rec.get("payload"), dict):
                 payload = rec["payload"]
                 payload_type = payload.get("type")
-                if payload_type == "function_call":
-                    call_id = str(payload.get("call_id", ""))
-                    if call_id:
-                        raw_args = payload.get("arguments", "{}")
+                if payload_type in {"function_call", "custom_tool_call"}:
+                    call_id = str(payload.get("call_id") or "")
+                    name = str(payload.get("name") or "")
+                    custom = payload_type == "custom_tool_call"
+                    if not call_id:
+                        continue
+                    if custom and name in {"exec", "functions.exec"}:
+                        wrapped_count += 1
+                        parsed = codex_events.literal_call(payload.get("input"))
+                        if parsed is None:
+                            unparsed_count += 1
+                            continue
+                        name, args = parsed
+                    elif custom and name == "apply_patch":
+                        args = {"input": payload.get("input")}
+                    else:
+                        raw_args = payload.get("arguments", {})
                         try:
-                            parsed_args = (
-                                _JSON_DECODE(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                            )
-                        except json.JSONDecodeError:
-                            parsed_args = {}
-                        pending_calls[call_id] = (
-                            str(payload.get("name", "")),
-                            parsed_args if isinstance(parsed_args, dict) else {},
-                            timestamp,
-                        )
-                elif payload_type == "function_call_output":
-                    call = pending_calls.pop(str(payload.get("call_id", "")), None)
-                    if call is not None:
-                        _record_tool(call[0], call[1], str(payload.get("output", "")), timestamp)
+                            args = _JSON_DECODE(raw_args) if isinstance(raw_args, str) else raw_args
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(args, dict):
+                            continue
+                    if name in {"wait", "write_stdin"}:
+                        key = ("cell:" + str(args.get("cell_id")) if name == "wait"
+                               else "session:" + str(args.get("session_id")))
+                        previous = running.pop(key, None)
+                        if previous is not None:
+                            codex_calls[call_id] = (*previous[:3], custom or name == "wait")
+                        continue
+                    if name in SHELL_TOOL_NAMES or name in EDIT_TOOL_NAMES:
+                        codex_calls[call_id] = (name, args, timestamp, custom)
+                elif payload_type in {"function_call_output", "custom_tool_call_output"}:
+                    call = codex_calls.pop(str(payload.get("call_id", "")), None)
+                    if call is None:
+                        continue
+                    name, args, started, wrapped = call
+                    output = payload.get("output", "")
+                    body, handle, ec = codex_events.result(output, wrapped=wrapped)
+                    if handle:
+                        running[handle] = call
+                        continue
+                    if name in EDIT_TOOL_NAMES:
+                        if payload.get("status") not in {"failed", "error"}:
+                            _record_tool(name, args, body, timestamp or started)
+                    else:
+                        # Use only the outer process result, never a "PASS" or exit code
+                        # printed by a child process inside an unstructured output.
+                        _record_tool(name, args, body, timestamp or started, codex_exit=(ec,))
+
+    # An unfinished retry cannot silently fall back to an earlier successful check.
+    for name, args, started, _ in (*codex_calls.values(), *running.values()):
+        if name in SHELL_TOOL_NAMES:
+            _record_tool(name, args, "", started, codex_exit=(None,))
 
     _flush_ag_queue()
 
@@ -546,6 +593,9 @@ def harvest_transcript(
         "transcript_name": path.name,
         "compaction_count": compactions,
         "malformed_lines": malformed,
+        "codex_wrappers": wrapped_count,
+        "unparsed_wrappers": unparsed_count,
+        "checks_without_exit_code": sum(c["exit_code"] is None for c in observed),
         "total_user_turns": len(turns),
         "user_directives": selected_turns,
         "edited_files_observed": edited_files,
@@ -627,9 +677,6 @@ def match_command_in_checks(
     target = normalize_cmd(cmd)
     if not target:
         return None
-    for chk in reversed(observed_checks):
-        if chk.get("normalized_cmd") == target:
-            return chk
     for chk in reversed(observed_checks):
         if _cmd_matches_observed(target, str(chk.get("normalized_cmd", ""))):
             return chk

@@ -1,161 +1,132 @@
-# Project Handoff Skill 4.0.0
+# Project Handoff Skill 4.0.1
 
-`project-handoff` is a **machine-native, code-enforced** session handoff and autonomous AI project-documentation skill. Instead of writing human-oriented Markdown prose and validating it with fragile regexes, v4.0 persists compact, strictly typed JSON state inside `.agent-handoff/` so a fresh coding-agent session can resume in one command with zero drift blind spots, zero hallucinated verifications, and half the cold-start latency.
+Save a small project checkpoint for the next coding session. One `resume` command compares the current workspace with the saved baseline and returns the goal, constraints, pending work, evidence, prerequisites, and the next action.
 
-## Why 4.0 (Code Rules Over Prompt Prose)
+Python 3.10+ · standard library · Windows, macOS, Linux · [MIT](LICENSE)
 
-Previous versions relied on ~21 KB of prompt rules and regex parsing over a human-readable `项目开发交接.md`. In real multi-compaction, dirty-worktree repositories, prose handoffs still suffered from six structural failures:
+**中文简介**　明确要求保存时才写交接。接手时先检查工作区变化、验证是否过期、先读文件是否有效。仅询问进度或说“同步”不会触发保存。[中文用法](#中文用法)
 
-1. **Dirty-worktree drift blindness**: when `HEAD` does not move between sessions (dirty tree across multiple turns), Git commit diff alone cannot distinguish this session's edits from historical dirty files or post-handoff external modifications.
-2. **Unverified `[已验证]` claims & post-edit staleness**: checking whether a bullet contains backticks or a date cannot catch a failed command claimed as passing, or a passing test invalidated by later file edits.
-3. **Broken paths and out-of-bounds line ranges**: deleted or shifted `先读` references silently broke fresh sessions.
-4. **Full-file rewrite drift**: rewriting a 4,000-character Markdown document on every checkpoint risked silently dropping early constraints or mis-tagging inherited items.
-5. **Zombie carry-over bloat**: recurring pitfalls and rules accumulated in handoffs instead of graduating into linters/tests.
-6. **Multi-turn cold-start overhead**: fresh sessions spent 10+ tool calls re-reading handoff docs, `git status`, `git diff`, and `先读` slices before taking the first action.
+## Install or upgrade
 
-v4.0 moves all of those invariants out of prompts and into deterministic Python standard-library code.
+Choose [main](https://github.com/svd748xyz/project-handoff-skill) for the current source or [Releases](https://github.com/svd748xyz/project-handoff-skill/releases) for a tagged snapshot. See [changes since 4.0.0](CHANGELOG.md).
 
-## What changed in 4.0.0
+Run the following from the repository root.
 
-- **Machine-native two-layer JSON state (`.agent-handoff/`)**:
-  - `.agent-handoff/handoff.json` (**schema 6**, hard cap `9.5 KB`): strictly typed hot session state with stable IDs (`C*`, `D*`, `W*`, `V*`, `P*`, `O*`), automatic `carry_count` tracking, and ID-keyed incremental delta merges (`delta.json`) — no more full-file rewrites.
-  - `.agent-handoff/project-doc.json` (**schema 1**, hard cap `7.5 KB`): autonomously maintained AI-native project index tracking verified commands, module entrypoints, code-enforced invariants, active repo-scoped decisions, and a `graduation_queue` pushing mechanical rules/pitfalls into linters or tests.
-  - `.agent-handoff/worktree.snapshot.json` & `evidence.cache.json`: script-private read-only SHA-256 / fast64 fingerprints and harvested transcript evidence (never read by the LLM, never touches `git stash` or `.gitignore`).
-- **Deterministic multi-harness `harvest` (`transcript_harvester.py`)**: mines Antigravity (including background-task `SYSTEM_MESSAGE` exit-code pairing), Claude Code, and Codex JSONL transcripts for user directives, real commands + exit codes, failure-to-fix pitfall traces, and post-check file edits. Gracefully degrades when no transcript is provided.
-- **Hard anti-hallucination & staleness gates (`handoff_schema.py`)**:
-  - Blocks `status: "verified"` claims contradicted by or unobserved in a harvested transcript, weak evidence strings, non-zero exit codes, secrets, placeholders, ephemeral live-process phrasing (`PID` / `后台运行中`), and broken/out-of-bounds `preread` slices (`> 5` files hard-blocked).
-  - Automatically binds `watched_hashes` and flips verification `freshness` to `"stale"` whenever watched files change after `checked_at` or after the transcript check.
-  - Warns when a constraint duplicates root `AGENTS.md` / `CLAUDE.md`.
-- **Single-command AI boot packet (`resume`)**: returns a self-contained JSON packet with live `HEAD` + dirty-worktree drift (`+added`, `~modified` with `dirty_diff_preview`, `-deleted`), verification freshness, `preread` slice integrity + bounded inline code slices, safe shell-free precondition probes (`file_exists`, `path_absent`, `text_contains`, `file_mtime_tail`, `process_absent`, `env_set`, `git_clean_path`, `manual`), and `project-doc.json` summary.
-- **Autonomous doc-hygiene auditor (`audit-docs`)**: flags `BROKEN_MODULE_PATH`, `BROKEN_ENFORCER`, `OBSOLETE_DECISION`, and `graduation_queue` items, with `--prune-dead` self-healing.
-- **Prompt shrunk by 68%**: `SKILL.md` reduced to ~6.7 KB; legacy `references/*.md` and regex `validate_handoff.py` replaced by executable code and automated unit tests.
-- **Seamless legacy read**: if `.agent-handoff/handoff.json` does not exist yet, `harvest` and `resume` automatically read legacy `项目开发交接.md` for smooth migration.
-
-### Measured v3.2.0 vs v4.0.0 Benchmark
-
-Evaluated on an identical 6-trap deterministic gate suite and 3×2 independent cold-resume agent replicates with 4 post-handoff traps injected on an unchanged dirty `HEAD`:
-
-| Metric | v3.2.0 | v4.0.0 | Delta |
-|---|---|---|---|
-| Skill prompt size (`SKILL.md` + `references/`) | 20,937 B | **6,662 B** | **-68.2%** |
-| Deterministic trap gate suite (6 writer/reader traps) | 0 / 6 (0%) | **6 / 6 (100%)** | **+100%** |
-| Cold-resume planner turns (median, 3 reps) | 8 turns | **4 turns** | **-50.0%** |
-| Cold-resume tool calls (median, 3 reps) | 12 calls | **4 calls** | **-66.7%** |
-| Cold-resume wall-clock latency (median, 3 reps) | 55.0 s | **27.0 s** | **-50.9% (2.04× faster)** |
-| Total context processed (`input + cache_read`, median) | 233,283 tok | **103,392 tok** | **-55.7%** |
-| Output tokens (median) | 6,585 tok | **4,267 tok** | **-35.2%** |
-
-## Download and install
-
-The repository is public and requires **Python 3.10+** (standard library only, zero network calls). Licensed under [MIT](LICENSE).
-
-- [Latest source](https://github.com/svd748xyz/project-handoff-skill): follows `main`.
-- [Releases](https://github.com/svd748xyz/project-handoff-skill/releases): pick a fixed version.
-- [4.0.0 notes](CHANGELOG.md): full changelog.
-
-From a cloned or extracted repository:
-
-```bash
+```sh
+python -B tools/install.py --diagnose
 python -B tools/install.py --agent codex --scope user
 python -B tools/install.py --agent codex --scope user --apply
 ```
 
-On macOS/Linux use `python3` if `python` is unavailable; on Windows `py -3` also works. For Claude Code, add `--agent claude --explicit-only`.
-
-**Upgrading from 3.x:** preview the destination with the first command, move the old `project-handoff` directory to a backup outside the skill discovery path, then run with `--apply`. The installer never overwrites an existing directory. Existing projects with a legacy `项目开发交接.md` are automatically detected on the first `harvest` or `resume` and migrated into `.agent-handoff/handoff.json` on the next `commit`.
-
-## Repository layout
-
-```text
-project-handoff-skill/
-├── .github/workflows/ci.yml
-├── README.md
-├── CHANGELOG.md
-├── LICENSE
-├── tools/
-│   ├── install.py
-│   ├── test_installer.py
-│   ├── test_regressions.py
-│   ├── smoke_install.py
-│   └── check_release.py
-└── skills/project-handoff/
-    ├── SKILL.md
-    ├── agents/openai.yaml
-    └── scripts/
-        ├── manage_handoff.py
-        ├── handoff_schema.py
-        ├── worktree_tracker.py
-        ├── transcript_harvester.py
-        └── test_handoff.py
-```
-
-## Safe multi-agent installer
-
-The installer defaults to a dry run and never overwrites an existing destination.
+Use `python3` or `py -3` where appropriate. The first command inventories installed copies, resolved paths, local differences and UI metadata. The second previews the destination. Only `--apply` installs. Existing destinations are never overwritten. To upgrade, back up local edits outside skill discovery paths, move the old copy aside, then install and rerun the inventory. Check aliases before moving any directory.
 
 | Agent | User scope | Project scope |
 |---|---|---|
-| Codex | `$CODEX_HOME/skills` when set; otherwise existing `~/.codex/skills`, then `~/.agents/skills` | `<project>/.agents/skills` |
-| Claude Code | `~/.claude/skills` | `<project>/.claude/skills` |
-| GitHub Copilot | `~/.copilot/skills` | `<project>/.github/skills` |
-| Generic Agent Skills | `~/.agents/skills` | `<project>/.agents/skills` |
+| Codex | `$CODEX_HOME/skills` if set, otherwise existing `~/.codex/skills`, then `~/.agents/skills` | `.agents/skills` |
+| Claude Code | `~/.claude/skills` | `.claude/skills` |
+| GitHub Copilot | `~/.copilot/skills` | `.github/skills` |
+| Generic Agent Skills | `~/.agents/skills` | `.agents/skills` |
 
-Use `--dest /exact/skill/directory` to override the default (final `project-handoff` folder, not its parent).
+Use `--dest` for the exact final skill directory. Claude supports `--explicit-only`. Codex can discover the skill from natural-language requests. Saving requires a clear request to persist a handoff. A review, a long conversation or a Git sync request does not authorize a checkpoint.
 
-## CLI workflow
+## Quick start
 
-### 1. Harvest deterministic ground truth
+Use the installed `scripts/manage_handoff.py` in place of the source path below. Set `--root` to the directory to hand off, including a subdirectory in a monorepo.
 
-```bash
-python -B skills/project-handoff/scripts/manage_handoff.py harvest --root /path/to/project [--transcript /path/to/transcript.jsonl]
+```sh
+python -B skills/project-handoff/scripts/manage_handoff.py inspect --root .
+python -B skills/project-handoff/scripts/manage_handoff.py resume --root .
 ```
 
-### 2. Commit an ID-keyed delta (and auto-sync `project-doc.json`)
+A new project has no checkpoint yet. Use `inspect` for read-only facts or `harvest --root . --transcript /path/to/current.jsonl` to collect evidence. Copy the returned `base_revision` and `evidence_id` into a delta. A minimal first save with no transcript or recorded checks can use the following delta.
 
-Write `.agent-handoff/delta.json` containing only new, updated, or resolved IDs, then run:
-
-```bash
-python -B skills/project-handoff/scripts/manage_handoff.py commit --root /path/to/project
+```json
+{
+  "base_revision": "initial",
+  "evidence_id": null,
+  "session_scope": "Planned the import checks",
+  "goal": {"objective": "Handle malformed input", "phase": "Testing"},
+  "next": {
+    "first_action": "Add a test for an empty file",
+    "acceptance": "The importer reports the empty input without crashing"
+  }
+}
 ```
 
-Add `--preview` to validate without writing, `--strict` to treat warnings as errors, or `--prune-dead` to prune missing module/decision paths from `project-doc.json`.
+Use `--delta -` to supply JSON on stdin, or pass the path to your own draft. The following commands use a file named `my-delta.json` outside the project.
 
-### 3. Single-command cold resume
-
-```bash
-python -B skills/project-handoff/scripts/manage_handoff.py resume --root /path/to/project
+```sh
+python -B skills/project-handoff/scripts/manage_handoff.py commit --root . --delta ../my-delta.json --preview --json
+python -B skills/project-handoff/scripts/manage_handoff.py commit --root . --delta ../my-delta.json --json
+python -B skills/project-handoff/scripts/manage_handoff.py resume --root .
 ```
 
-Returns a compact JSON boot packet with `alerts`, `workspace_drift` (including `dirty_diff_preview`), live `verifications[].freshness`, `next.preread` slice integrity + inline content, evaluated read-only `next.preconditions`, and `project_doc_summary`.
+`commit` here publishes a local handoff. It does not create a Git commit. Exit code 0 and `SAVED` confirm publication. Preview checks the same inputs without writing. Use `--strict` to reject warnings. Successful writes always emit a single JSON object, including warnings. `--json` extends JSON output to previews and validation errors.
 
-### 4. Audit autonomous project docs & validate state
+## Verified work
 
-```bash
-python -B skills/project-handoff/scripts/manage_handoff.py audit-docs --root /path/to/project [--prune-dead]
-python -B skills/project-handoff/scripts/manage_handoff.py validate --root /path/to/project [--strict]
+A check belongs to the checkpoint revision on which it was collected. Choose a collection method before saving.
+
+- `harvest --root . --transcript /path/to/current.jsonl` pairs recognized Antigravity, Claude Code and Codex calls with their results. Codex support includes direct function calls, literal `tools.exec_command` wrappers, paired wait results, and custom patch calls. Coverage counters distinguish unrecognized wrappers and checks with missing exit codes. Dynamic JavaScript is never evaluated. Keep the transcript scoped to the correct project.
+- `record-check --root . --watch parser.py -- python -B -m unittest` **runs a real program** using the caller's argv in the selected project. Use only authorized commands. Program output goes to stderr and is not persisted by the recorder. The JSON result includes the command, exit status, revision and evidence ID. The CLI returns the program's exit code. A nonzero result also counts as evidence. Repeat `--watch` for each dependency to capture its content at check completion, so later edits before saving invalidate that result.
+
+Use the exact returned command and current IDs. For example, include the following inside the delta when that test passed and covers `parser.py`.
+
+```json
+{
+  "upsert": {
+    "work": [{
+      "id": "W1", "summary": "Added an empty-file check", "files": ["parser.py"],
+      "status": "verified", "verification_ids": ["V1"]
+    }],
+    "verifications": [{
+      "id": "V1", "claim": "Empty-file case passes", "cmd": "python -B -m unittest",
+      "exit_code": 0, "evidence": "12 tests passed, including empty input",
+      "watched_paths": ["parser.py"]
+    }]
+  }
+}
 ```
 
-## Security and privacy
+An observed failure or a command missing from a supplied transcript blocks a new verified claim. Without command evidence, self-reported success is saved as `implemented_unverified` with a warning or rejected in strict mode. Unrelated or stale results cannot certify work. Commit and resume check file coverage, which cannot prove the semantic scope of a test. Use accurate watched paths and keep meaningful evidence. For genuine manual review, use `grounding: "external_manual"` with `inspected_artifacts` and no command.
 
-- All scripts are local, stdlib-only, and make zero network requests.
-- `worktree_tracker.py` is strictly read-only on Git (`git status --porcelain -z`, `git log`, `git diff`); it never runs `git stash`, `git checkout`, or `git commit`, and excludes `.agent-handoff/` from dirty-state calculations.
-- `handoff_schema.py` rejects AWS keys, private keys, common API tokens (`sk-`, `ghp_`, `github_pat_`, `xox?-`, `AIza`), bearer tokens, and secret assignments, and redacts secrets in harvested transcripts and precondition snippets.
-- Safe precondition probes execute without shell interpolation (`subprocess.run(..., shell=False)` or pure Python checks).
+## State and recovery
 
-## 中文说明
+The skill stores local JSON under `.agent-handoff/`.
 
-`project-handoff` 4.0 彻底放弃“面向人看的长篇 Markdown 散文 + 正则猜语义”，改为**以代码规范代替 Prompt 规范**的机器原生方案：
+| File | Purpose |
+|---|---|
+| `handoff.json` | Schema 6, up to 9,500 UTF-8 bytes. ID-keyed task state and next steps. |
+| `project-doc.json` | Schema 1, up to 7,500 bytes. Module roles, commands, invariants, repository decisions and rule candidates. |
+| `worktree.snapshot.json` | Baseline for Git and dirty-file comparisons. |
+| `checkpoint.json` | Manifest published after the three files above. Keep the group together. |
+| `evidence.cache.json` | Revision-scoped observations. Only transcript collection and explicit command recording refresh it. |
+| `.writer.lock`, `.checkpoint.pending` | OS-managed writer lock and a temporary recovery record. An idle lock file is normal. |
 
-- **面向 AI 的两层强类型 JSON**：所有持久化状态集中在项目目录 `.agent-handoff/` 下——`handoff.json` 存会话热状态（带稳定短 ID、自动累加 `carry_count`，支持增量 `delta.json` 合并而非全文重写）；`project-doc.json` 由脚本自主维护项目级 AI 知识索引（实测命令入口、模块路径、已升格代码门禁不变量、活跃仓库决策、待转代码的 `graduation_queue`）。给人看的汇报只在对话里输出简短中文摘要。
-- **6 道硬代码门禁，根治交接幻觉与漂移**：
-  1. **只读脏树指纹**：即使连续多轮不 `git commit`（`HEAD` 不变、一直 `dirty`），也能精确算出本会话增删改了哪几个文件，并在冷启动时捕获交接后的外部暗改。
-  2. **多宿主 Transcript 证据挖掘**：兼容 Antigravity（含后台任务退出码回传）、Claude Code 与 Codex 的 JSONL 日志，自动抽出用户禁令、真实命令退出码与失败→修复踩坑轨迹。
-  3. **反幻觉与改动即失效**：编造未跑过或已失败命令的 `verified` 直接拦截；测试通过后又改过关联文件时自动标为 `stale`。
-  4. **引用完整性锁死**：`preread` 与 `work.files` 路径不存在、行号越界、越权路径遍历、超过 5 个文件全部在保存期直接报错。
-  5. **无 Shell 注入的前置探针**：支持 `file_exists`、`path_absent`、`text_contains`、`file_mtime_tail`、`process_absent`、`env_set`、`git_clean_path` 等结构化安全探针。
-  6. **规则转代码升格闭环**：重复出现的踩坑与约束自动进入 `graduation_queue`，推动转化为 lint/test 后从文档删除，严控文档体积上限，绝不养出臃肿的僵尸文档。
-- **单命令冷启动**：新会话只需执行一条 `resume` 命令即可拿到包含实时漂移、diff 预览、过期告警、内联代码切片与探针结果的完整 JSON 启动包，实测将冷启动工具调用减少 **66.7%**、耗时缩短 **50.9%**、上下文处理量降低 **55.7%**。
+- **Two windows.** Use independent drafts and pass both IDs. A conflict means another window saved or refreshed evidence. Inspect again and merge the intended changes. For compatibility, omitted IDs check for conflicts only during the command itself. The default `delta.json` is removed only if it is still the consumed draft. Explicit paths are retained.
+- **Interrupted write.** If a save is still running, let it finish. Run `recover --root .` to preview rollback or finalization. Once authorized, use `recover --root . --apply`. Recovery refuses unexpected external edits. Missing or inconsistent files without a recovery record require a consistent backup. An alert with `next: null` blocks automatic continuation.
+- **Capacity.** Preview reports remaining bytes. Limits are enforced before writing. Use explicit `project_doc.drop_commands`, `drop_modules`, `drop_invariants`, or `drop_decisions` to remove entries by ID, command or module path as appropriate. See [SKILL.md](skills/project-handoff/SKILL.md) for delta fields.
+- **Migration.** Existing v4 schema 6 records can be read without rewriting them. The next successful save writes compact JSON and the new manifest. If only a v3 `项目开发交接.md` exists, harvest and resume expose it for review. Transfer the needed facts into a delta before saving. Avoid writing the same project with older skill versions after upgrading.
 
-## License
+## Reading the packet
 
-MIT
+`resume` returns `READY`, `DRIFT_OR_ALERT`, `LEGACY_MARKDOWN_FOUND` or `NO_HANDOFF`. Check the status and alerts even on exit 0. Review branch, HEAD, scope, dirty paths, stale checks, prerequisites and modified prereads before acting. Use `--no-probes` and `--no-inline-preread` to omit those operations.
+
+Git status covers tracked and non-ignored untracked files under the selected root, excluding handoff state. Large dirty files are hashed in full using bounded reads. Metadata caches can miss changes that preserve file identity, length and timestamps. Explicit watched paths are rechecked. Non-Git projects rely on explicit watches and preread integrity. A Git diff preview compares against the index, not a stored copy of the old dirty content.
+
+Use `validate --root . [--strict]` to check saved state and `audit-docs --root .` for broken paths, obsolete decisions or missing enforcers. Add `--prune-dead` only when intentionally updating the index.
+
+## Privacy and limitations
+
+Collection, storage and checks run locally. A program explicitly invoked via `record-check` has its own permissions and behavior. Use trusted projects and inputs. Never pass secrets as arguments. Pattern-based redaction cannot identify every private value. Review snippets before sharing. State may include commands, paths and project details. The skill never edits ignore rules. To keep files local, consider adding `.agent-handoff/` to your own Git exclude file.
+
+## Testing
+
+Run `python -B tools/check_release.py`, `python -B tools/test_installer.py`, `python -B tools/test_regressions.py`, `python -B tools/smoke_install.py`, and `python -B -m unittest discover -s skills/project-handoff/scripts -p "test_*.py" -v`. Tests use temporary projects. [CI](.github/workflows/ci.yml) covers Python 3.10, 3.12 and the current 3.x on Ubuntu, Windows and macOS. The [4.0.0 benchmarks](CHANGELOG.md#400--2026-12-07) describe historical samples only.
+
+## 中文用法
+
+- **保存**　说“写交接，保存本轮项目进度”。脚本采集事实，按 ID 合并变化。已有项目会在下一次明确保存时升级为紧凑格式。
+- **接手**　说“读取交接，核对变化后继续”。只想查看时可说“查看项目交接，只汇报，不修改”。遇到缺失快照、记录损坏或失效验证时，先处理对应问题。
+- **多窗口**　各自使用独立草稿，带上采集时返回的两个标识。收到冲突提示后重新读取并合并。请勿删除其他窗口的草稿或正在使用的锁文件。
+- **验证**　动态工具包装无法还原时，保留未验证状态。确需复验时，使用 `record-check` 直接运行已获授权的命令。可用 `tools/install.py --diagnose` 检查本机重复安装与文件差异。

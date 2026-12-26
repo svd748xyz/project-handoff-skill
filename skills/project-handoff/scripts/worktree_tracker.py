@@ -15,7 +15,7 @@ import subprocess
 import time
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 STATE_DIR = ".agent-handoff"
 HANDOFF_FILE = "handoff.json"
@@ -27,7 +27,7 @@ LEGACY_HANDOFF_NAME = "项目开发交接.md"
 NO_GIT = "not-a-git-repository"
 
 SMALL_FILE_LIMIT = 2 * 1024 * 1024
-FAST_CHUNK_BYTES = 64 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
 MAX_LOG_LINES = 30
 _RACY_WINDOW_NS = 50_000_000
 
@@ -232,7 +232,7 @@ def safe_resolve_child(root: Path, rel_path: str) -> tuple[Path | None, str | No
 
 def git_run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
+        ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", str(root), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -243,7 +243,7 @@ def git_run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def git_run_bytes(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(root), *args],
+        ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", str(root), *args],
         capture_output=True,
         check=False,
     )
@@ -260,45 +260,51 @@ def file_fingerprint(
     """Compute a deterministic content/stat fingerprint for a file or directory."""
     if st is None:
         try:
-            st = path.stat()
+            st = path.lstat()
         except FileNotFoundError:
             return {"kind": "missing", "digest": "missing"}
         except OSError as exc:
             return {"kind": "error", "digest": f"error:{exc}"}
 
-    if stat.S_ISDIR(st.st_mode):
-        entries: list[tuple[str, int, int, int]] = []
-        max_mtime = st.st_mtime_ns
+    if _is_link_or_reparse(st):
         try:
-            with os.scandir(path) as it:
-                for entry in it:
-                    try:
+            target = os.fsencode(os.readlink(path))
+            return {"kind": "link", "digest": "link:" + hashlib.sha256(target).hexdigest()}
+        except OSError as exc:
+            return {"kind": "error", "digest": f"error:{exc}"}
+
+    if stat.S_ISDIR(st.st_mode):
+        # Explicit directory watches include nested changes without following links.
+        hasher = hashlib.sha256()
+        max_mtime, count = st.st_mtime_ns, 0
+        stack = [path]
+        try:
+            while stack:
+                directory = stack.pop()
+                with os.scandir(directory) as entries:
+                    for entry in sorted(entries, key=lambda item: item.name):
+                        if entry.name.casefold() in {".git", STATE_DIR}:
+                            continue
                         est = entry.stat(follow_symlinks=False)
-                        entries.append(
-                            (
-                                entry.name,
-                                int(stat.S_ISDIR(est.st_mode)),
-                                est.st_size,
-                                est.st_mtime_ns,
-                            )
-                        )
-                        if est.st_mtime_ns > max_mtime:
-                            max_mtime = est.st_mtime_ns
-                    except OSError:
-                        entries.append((entry.name, -1, 0, 0))
-        except OSError:
-            pass
-        payload = b"".join(
-            f"{name}\x00{is_dir}\x00{size}\x00{mtime}\n".encode("utf-8", "surrogateescape")
-            for name, is_dir, size, mtime in sorted(entries)
-        )
-        digest = hashlib.sha256(payload).hexdigest()[:16]
-        return {
-            "kind": "dir",
-            "entries": len(entries),
-            "mtime_ns": max_mtime,
-            "digest": f"dir:{len(entries)}:{max_mtime}:{digest}",
-        }
+                        child = Path(entry.path)
+                        max_mtime = max(max_mtime, est.st_mtime_ns)
+                        if stat.S_ISDIR(est.st_mode) and not _is_link_or_reparse(est):
+                            stack.append(child)
+                            digest = "dir"
+                        else:
+                            fp = file_fingerprint(child, st=est)
+                            if fp["kind"] == "error":
+                                return fp
+                            digest = fp["digest"]
+                        count += 1
+                        hasher.update(os.fsencode(child.relative_to(path)) + b"\0" + digest.encode() + b"\0")
+        except OSError as exc:
+            return {"kind": "error", "digest": f"error:{exc}"}
+        return {"kind": "dir", "entries": count, "mtime_ns": max_mtime,
+                "digest": "tree:" + hasher.hexdigest()}
+
+    if not stat.S_ISREG(st.st_mode):
+        return {"kind": "error", "digest": "error:unsupported file type"}
 
     size = st.st_size
     mtime_ns = st.st_mtime_ns
@@ -318,7 +324,8 @@ def file_fingerprint(
     if (
         cached is not None
         and snap_mtime_ns is not None
-        and cached.get("kind") in {"file", "file_large"}
+        and cached.get("kind") == "file"
+        and str(cached.get("digest", "")).startswith("sha256:")
         and cached.get("size") == size
         and cached.get("mtime_ns") == mtime_ns
         and mtime_ns < snap_mtime_ns
@@ -340,10 +347,9 @@ def file_fingerprint(
         else:
             hasher = hashlib.sha256()
             with open(path, "rb") as fh:
-                hasher.update(fh.read(FAST_CHUNK_BYTES))
-                fh.seek(max(0, size - FAST_CHUNK_BYTES))
-                hasher.update(fh.read(FAST_CHUNK_BYTES))
-            digest = f"fast64:{size}:{hasher.hexdigest()}"
+                for chunk in iter(lambda: fh.read(HASH_CHUNK_BYTES), b""):
+                    hasher.update(chunk)
+            digest = "sha256:" + hasher.hexdigest()
             kind = "file_large"
     except OSError as exc:
         return {"kind": "error", "digest": f"error:{exc}"}
@@ -364,6 +370,7 @@ def read_slice_info(
     lines: list[int] | None = None,
     *,
     max_inline_chars: int = 1800,
+    redact: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Read a numbered line slice and compute its SHA-256 digest."""
     resolved, err = safe_resolve_child(root, rel_path)
@@ -445,6 +452,8 @@ def read_slice_info(
     numbered = "\n".join(
         f"{used[0] + idx}: {line}" for idx, line in enumerate(slice_lines)
     )
+    if redact is not None:
+        numbered = redact(numbered)
     truncated = len(numbered) > max_inline_chars
     if truncated:
         numbered = numbered[:max_inline_chars].rstrip() + "\n... [truncated]"
@@ -1056,8 +1065,7 @@ def _fast_status(
                             if sub_files is None:
                                 return None
                             if sub_files:
-                                status[rel] = "??"
-                                stat_map[rel] = est
+                                status.update(dict.fromkeys(sub_files, "??"))
                                 untracked_paths.extend(sub_files)
                         continue
 
@@ -1121,6 +1129,9 @@ def _fast_status(
                             continue
 
                     t0 = time.time_ns()
+                    if est.st_size > SMALL_FILE_LIMIT or not stat.S_ISREG(est.st_mode):
+                        # Avoid allocating an entire large blob just to determine Git status.
+                        return None
                     with open(entry_path, "rb") as blob_fh:
                         data = blob_fh.read()
                     blob_sha1 = _blob_sha1(data)
@@ -1179,7 +1190,7 @@ def _fast_status(
 
 def _git_status_scoped(root: Path, scope_path: str) -> dict[str, str]:
     proc = git_run_bytes(
-        root, "status", "--porcelain", "-z", "--untracked-files=normal", "--", "."
+        root, "status", "--porcelain", "-z", "--untracked-files=all", "--", "."
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace").strip()
@@ -1279,6 +1290,8 @@ def capture_worktree(
     )
     files: dict[str, Any] = {}
     digest_hasher = hashlib.sha256()
+    # A clean tree after a new commit is not the baseline that passed the previous test.
+    digest_hasher.update(f"{head_sha}\0{scope_path}\0".encode("utf-8", "surrogateescape"))
     for rel in sorted(status_entries):
         xy = status_entries[rel]
         cached_entry = prev_files.get(rel) if isinstance(prev_files.get(rel), dict) else None

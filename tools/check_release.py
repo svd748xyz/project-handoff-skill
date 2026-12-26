@@ -25,6 +25,11 @@ REQUIRED = (
     SKILL / "scripts" / "transcript_harvester.py",
     SKILL / "scripts" / "manage_handoff.py",
     SKILL / "scripts" / "test_handoff.py",
+    SKILL / "scripts" / "checkpoint_store.py",
+    SKILL / "scripts" / "evidence_cache.py",
+    SKILL / "scripts" / "codex_events.py",
+    SKILL / "scripts" / "test_properties.py",
+    SKILL / "scripts" / "test_checkpoint.py",
 )
 OBSOLETE = (
     SKILL / "scripts" / "validate_handoff.py",

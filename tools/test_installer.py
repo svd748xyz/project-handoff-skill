@@ -65,9 +65,26 @@ def main() -> int:
             "worktree_tracker.py",
             "transcript_harvester.py",
             "test_handoff.py",
+            "checkpoint_store.py",
+            "evidence_cache.py",
+            "codex_events.py",
+            "test_properties.py",
+            "test_checkpoint.py",
         ):
             assert (copilot_destination / "scripts" / script_name).is_file(), script_name
         assert not (copilot_destination / "agents").exists()
+
+        # Diagnose version drift and missing metadata without moving or modifying copies.
+        project_copy = root / "project" / ".agents" / "skills" / "project-handoff"
+        install.install_skill(agent="agents", destination=project_copy, claude_explicit_only=False)
+        entry = project_copy / "SKILL.md"
+        entry.write_text("customized\n", encoding="utf-8")
+        report = install.diagnose_installs(root / "home", root / "project", codex_destination)
+        by_target = {i["target"]: i for i in report["copies"]}
+        assert by_target[str(project_copy)]["changed"] == ["SKILL.md"]
+        assert not by_target[str(project_copy)]["openai_yaml"]
+        assert by_target[str(codex_destination)]["openai_yaml"]
+        assert entry.read_text(encoding="utf-8") == "customized\n"
 
         try:
             install.install_skill(

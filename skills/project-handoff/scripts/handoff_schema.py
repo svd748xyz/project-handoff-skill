@@ -38,6 +38,7 @@ WORK_STATUSES = {"verified", "implemented_unverified", "pending"}
 VERIFICATION_STATUSES = {"verified", "implemented_unverified", "pending", "stale"}
 GROUNDING_TYPES = {
     "transcript",
+    "recorded",
     "live_probe",
     "self_reported",
     "external_manual",
@@ -243,7 +244,12 @@ def _value_group_idx(match: re.Match[str]) -> int:
 def redact_secrets(text: str) -> str:
     if not text or not _has_hint(text, _SEC_HINTS):
         return text
-    text = PRIVATE_KEY_RE.sub("[redacted-private-key]", text)
+    if PRIVATE_KEY_RE.search(text):
+        text = re.sub(
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?"
+            r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)",
+            "[redacted-private-key]", text, flags=re.DOTALL,
+        )
 
     def _replace_match(match: re.Match[str]) -> str:
         gi = _value_group_idx(match)
@@ -302,7 +308,7 @@ def now_iso() -> str:
 
 
 def serialize_compact(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
 
 
 def extract_enforcer_path(enforced_by: str) -> str:
@@ -397,6 +403,8 @@ def check_watched_freshness(
         return status, []
 
     reasons: list[str] = []
+    if verification.get("transcript_contradicted"):
+        reasons.append("latest observed result did not confirm success")
     watched_hashes = verification.get("watched_hashes")
     if not isinstance(watched_hashes, dict):
         watched_hashes = {}
@@ -413,6 +421,9 @@ def check_watched_freshness(
             continue
 
         fp = current_files.get(str(rel)) if current_files else None
+        if verification.get("watched_paths") or verification.get("inspected_path"):
+            # An explicit dependency gets a fresh read even when timestamps were preserved.
+            fp = None
         if fp is None:
             resolved, err = wt.safe_resolve_child(root, str(rel))
             if err or resolved is None:
@@ -420,7 +431,9 @@ def check_watched_freshness(
                 continue
             fp = wt.file_fingerprint(resolved)
 
-        if fp.get("digest") != expected:
+        if fp.get("kind") == "error":
+            reasons.append(f"{rel}: unreadable")
+        elif fp.get("digest") != expected:
             reasons.append(f"{rel}: content changed ({fp.get('kind')})")
         elif (
             checked_dt is not None
@@ -713,6 +726,71 @@ def _check_budget(
         report.warnings.append(f"{name} is {byte_len} bytes (target <= {warn_bytes} B)")
 
 
+def verification_links(work: dict[str, Any], checks: list[dict[str, Any]]) -> list[str]:
+    """Link work only to fresh evidence covering all its files, including combined checks."""
+    requested = work.get("verification_ids")
+    if requested is not None and (not isinstance(requested, list) or not requested
+                                  or not all(isinstance(v, str) and v.strip() for v in requested)):
+        return []
+    paths = work.get("files", [])
+    if not isinstance(paths, list):
+        return []
+    files = {wt.norm_rel(str(path)) for path in paths}
+    covered: set[str] = set()
+    linked: list[str] = []
+    for check in checks:
+        vid = str(check.get("id", ""))
+        if not vid or (requested is not None and vid not in requested):
+            continue
+        if check.get("status") != "verified" or check.get("freshness") != "valid":
+            continue
+        if check.get("grounding") not in ("transcript", "recorded", "external_manual") and not (
+            check.get("inspected_path") and not check.get("cmd")
+        ):
+            continue
+        targets = check.get("watched_paths") or []
+        if not targets and check.get("inspected_path"):
+            targets = [check["inspected_path"]]
+        if not targets:
+            targets = check.get("inspected_artifacts") or []
+        if not isinstance(targets, list):
+            continue
+        if targets:
+            scope = {wt.norm_rel(str(p)) for p in targets}
+            overlap = {f for f in files if any(
+                p == "." or f == p or f.startswith(p + "/") for p in scope
+            )}
+        else:
+            hashes = check.get("watched_hashes") or {}
+            if not isinstance(hashes, dict):
+                continue
+            overlap = files if "__worktree__" in hashes else files.intersection(hashes)
+        if files and not overlap:
+            continue
+        if not files and requested is None and len(checks) != 1:
+            continue
+        linked.append(vid)
+        covered.update(overlap)
+    if covered != files or (requested is not None and set(requested) != set(linked)):
+        return []
+    return linked
+
+
+def reconcile_work(work: list[dict[str, Any]], checks: list[dict[str, Any]]) -> list[str]:
+    """Never advertise stale, unrelated or merely reported results as verified work."""
+    warnings: list[str] = []
+    for item in work:
+        if item.get("status") != "verified":
+            continue
+        linked = verification_links(item, checks)
+        if linked:
+            item["verification_ids"] = linked
+        else:
+            item["status"] = "implemented_unverified"
+            warnings.append(f"UNVERIFIED_WORK: {item.get('id')} lacks fresh evidence for its files")
+    return warnings
+
+
 def validate_handoff(
     root: Path,
     doc: dict[str, Any],
@@ -807,7 +885,7 @@ def validate_handoff(
                     add_err(f"{sec}[{label}].{field_name} empty")
             for enum_key, allowed, default_val in enum_checks:
                 val = item.get(enum_key, default_val) if default_val is not None else item.get(enum_key)
-                if val not in allowed:
+                if not isinstance(val, str) or val not in allowed:
                     add_err(f"{sec}[{label}].{enum_key} invalid: {val!r}")
             valid_items.append(item)
 
@@ -840,7 +918,7 @@ def validate_handoff(
                     msg = f"{sec}[{iid}].{field_name} non-existent path: {wt.norm_rel(str(raw_p))}"
                     (add_err if fatal else add_warn)(msg)
 
-    has_verified_ok = False
+    usable_checks: list[dict[str, Any]] = []
     transcript_harvested = bool((evidence_cache or {}).get("transcript_harvested"))
     for item in parsed["verifications"]:
         if item.get("status", "verified") != "verified":
@@ -865,10 +943,11 @@ def validate_handoff(
                 res, err = wt.safe_resolve_child(root, str(inspected))
                 if err or res is None or not res.exists():
                     add_err(f"verifications[{vid}].inspected_path missing: {wt.norm_rel(str(inspected))}")
-        elif not item.get("inspected_artifacts"):
+        elif (not isinstance(item.get("inspected_artifacts"), list) or not item["inspected_artifacts"]
+              or not all(isinstance(p, str) and p.strip() for p in item["inspected_artifacts"])):
             add_err(f"verifications[{vid}] external_manual requires inspected_artifacts")
 
-        if transcript_harvested and cmd and grounding not in {"external_manual", "inherited"}:
+        if transcript_harvested and cmd and grounding not in ("external_manual", "inherited"):
             if item.get("transcript_contradicted"):
                 add_err(
                     f"verifications[{vid}] HALLUCINATION BLOCKED: "
@@ -879,9 +958,6 @@ def validate_handoff(
                     f"verifications[{vid}] HALLUCINATION BLOCKED: "
                     f"{cmd!r} never observed with exit_code=0"
                 )
-
-        if len(report.errors) == err_before:
-            has_verified_ok = True
 
         if freshness_map and vid in freshness_map:
             freshness, reasons = freshness_map[vid]
@@ -895,13 +971,17 @@ def validate_handoff(
         if freshness == "stale":
             add_warn(f"verifications[{vid}] is stale ({'; '.join(reasons)})")
 
-    if any(item.get("status") == "verified" for item in parsed["work"]) and not has_verified_ok:
-        add_err("work has verified item(s) but verifications[] has no verified check")
+        if len(report.errors) == err_before and freshness == "valid":
+            usable_checks.append({**item, "freshness": freshness})
+
+    for work_item in parsed["work"]:
+        if work_item.get("status") == "verified" and not verification_links(work_item, usable_checks):
+            add_warn(f"UNVERIFIED_WORK: {work_item.get('id')} lacks fresh evidence for its files")
 
     for item in parsed["pitfalls"]:
         cc = safe_int(item.get("carry_count", 0))
         enf = item.get("enforcement", "irreducible")
-        if cc >= 2 and enf in {"lint_candidate", "test_candidate", "type_candidate"}:
+        if cc >= 2 and enf in ("lint_candidate", "test_candidate", "type_candidate"):
             add_warn(f"pitfalls[{item.get('id', '?')}] {enf} survived {cc} handoffs")
 
     nxt = doc.get("next")
@@ -924,7 +1004,7 @@ def validate_handoff(
                     add_err(f"next.preconditions[{idx}] must be an object")
                     continue
                 kind = probe.get("kind", "manual")
-                if kind not in PRECONDITION_KINDS:
+                if not isinstance(kind, str) or kind not in PRECONDITION_KINDS:
                     add_err(f"next.preconditions[{idx}].kind invalid: {kind!r}")
                 if kind != "manual" and not str(probe.get("target", "")).strip():
                     add_err(f"next.preconditions[{idx}] requires target")
@@ -1003,12 +1083,15 @@ def validate_project_doc(
         if val is not None and not isinstance(val, list):
             add_err(f"project-doc.{key} must be a list")
         elif isinstance(val, list) and cap is not None and len(val) > cap:
-            add_err(f"project-doc.{key} exceeds max {cap}")
+            hint = "drop_" + key
+            candidates = [str(item.get("id") or item.get("path")) for item in val if isinstance(item, dict)]
+            add_err(f"project-doc.{key} exceeds max {cap} by {len(val) - cap}. "
+                    f"Select entries to remove via project_doc.{hint} from {candidates!r}")
 
     for idx, cmd_item in enumerate(doc["commands"] if isinstance(doc.get("commands"), list) else ()):
         if not isinstance(cmd_item, dict) or not str(cmd_item.get("cmd", "")).strip():
             add_err(f"project-doc.commands[{idx}].cmd empty")
-        elif cmd_item.get("role", "other") not in COMMAND_ROLES:
+        elif not isinstance(cmd_item.get("role", "other"), str) or cmd_item.get("role", "other") not in COMMAND_ROLES:
             add_err(f"project-doc.commands[{idx}].role invalid: {cmd_item.get('role')!r}")
 
     for idx, mod in enumerate(doc["modules"] if isinstance(doc.get("modules"), list) else ()):

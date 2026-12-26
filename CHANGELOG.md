@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.1 — 2026-12-26
+
+- Added checkpoint revisions, evidence IDs, a cross-process writer lock, a manifest and interrupted-save recovery. Read-only inspection preserves the current evidence cache. Replaced, invalid or incomplete state no longer silently starts a new handoff.
+- Linked work to fresh checks, matched the latest equivalent command, and added Codex literal tool envelopes and an optional explicit `record-check` command. Self-reported commands without evidence are marked unverified.
+- Added recursive untracked-file coverage, full streaming hashes for large dirty files, preread-change alerts and redaction before truncation. Git host configuration still triggers the conservative fallback.
+- Compacted persisted JSON, added remaining-byte counts and explicit capacity errors. Successful commits now return clean JSON with warnings included. Existing v4 state stays readable.
+- Aligned skill prompts around intentional saves and read-only reviews. Added installation diagnostics and regression tests for publication, recovery, command collection, local Git overrides, and migration.
+
 ## 4.0.0 — 2026-12-07
 
 Breaking architectural redesign: replaces human-prose Markdown handoffs and regex validation with **machine-native typed JSON state**, deterministic ground-truth harvesting, hard code-enforced anti-hallucination/integrity gates, and autonomous AI project-doc maintenance.

@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -20,7 +19,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import handoff_schema as schema
 import manage_handoff as cli
 import transcript_harvester as harvester
 import worktree_tracker as wt
@@ -131,6 +129,17 @@ class ProjectHandoffV4Tests(unittest.TestCase):
         p.write_text(json.dumps(delta, ensure_ascii=False, indent=2), encoding="utf-8")
         return p
 
+    def _verified_delta(self) -> dict:
+        # Exercise the full proof path using a real local check, without a pytest dependency.
+        code, out = _run_cli(
+            "record-check", "--root", str(self.tmp), "--", sys.executable, "-B", "-c",
+            "import unittest; from app import add; unittest.TestCase().assertEqual(add(2, 3), 5)",
+        )
+        self.assertEqual(code, 0, out)
+        d = _base_delta(self.tmp)
+        d["upsert"]["verifications"][0].update(cmd=json.loads(out)["cmd"], evidence="add(2,3) == 5")
+        return d
+
     def test_01_full_lifecycle_harvest_commit_validate_resume(self) -> None:
         code, out = _run_cli("harvest", "--root", str(self.tmp))
         self.assertEqual(code, 0, out)
@@ -138,7 +147,7 @@ class ProjectHandoffV4Tests(unittest.TestCase):
         self.assertFalse(pack["has_previous_handoff"])
         self.assertEqual(pack["workspace"]["branch"], "main")
 
-        self._write_delta(_base_delta(self.tmp))
+        self._write_delta(self._verified_delta())
         code, out = _run_cli("commit", "--root", str(self.tmp))
         self.assertEqual(code, 0, out)
         saved = json.loads(out)
@@ -282,6 +291,8 @@ class ProjectHandoffV4Tests(unittest.TestCase):
         # Ensure helper.py mtime is older than transcript check timestamp
         old_ts = 1765000000
         os.utime(self.tmp / "helper.py", (old_ts, old_ts))
+        # A successful checkpoint scopes the old evidence to the previous revision.
+        self.assertEqual(_run_cli("harvest", "--root", str(self.tmp), "--transcript", str(tr))[0], 0)
         self._write_delta(d_helper)
         code, out = _run_cli("commit", "--root", str(self.tmp))
         self.assertEqual(code, 0, out)
@@ -337,7 +348,7 @@ class ProjectHandoffV4Tests(unittest.TestCase):
 
     def test_06_incremental_delta_carry_count_graduation_and_doc_pruning(self) -> None:
         # Commit 1: W1 verified, W2 implemented_unverified, P1 lint_candidate, D1 repo decision
-        d1 = _base_delta(self.tmp)
+        d1 = self._verified_delta()
         d1["upsert"]["work"].append(
             {"id": "W2", "area": "ui", "summary": "Drafted button", "files": ["helper.py"], "status": "implemented_unverified"}
         )

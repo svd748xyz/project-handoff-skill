@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Callable
 
@@ -913,12 +914,14 @@ class ProjectHandoffPropertyTests(unittest.TestCase):
         _git(repo, "commit", "-m", "init")
         sd2 = repo / wt.STATE_DIR
         sd2.mkdir()
+        rc, check = _run_cli("record-check", "--root", str(repo), "--", sys.executable, "-B", "f.py")
+        self.assertEqual(rc, 0, check)
         (sd2 / wt.DELTA_FILE).write_text(json.dumps({
             "session_scope": "wt stale test",
             "goal": {"objective": "obj", "phase": "p"},
             "upsert": {
                 "work": [{"id": "W1", "area": "a", "summary": "s", "files": ["f.py"], "status": "verified"}],
-                "verifications": [{"id": "V1", "claim": "ok", "cmd": "pytest", "exit_code": 0, "evidence": "1 passed"}],
+                "verifications": [{"id": "V1", "claim": "ok", "cmd": json.loads(check)["cmd"], "exit_code": 0, "evidence": "f.py ran successfully"}],
             },
             "next": {"first_action": "next", "acceptance": "ok", "preread": [{"path": "f.py", "lines": [1, 1], "reason": "r"}]},
         }), encoding="utf-8")
@@ -1094,8 +1097,22 @@ class ProjectHandoffPropertyTests(unittest.TestCase):
         self.assertIsNotNone(found)
         head_info = wt._read_head(found[1], found[2])
         self.assertIsNotNone(head_info)
-        # Non-matching untracked file + realistic .gitignore MUST hit _fast_status
-        fast_hit = wt._fast_status(found[0], found[1], found[2], gi_repo, found[3], head_info[1], None, None)
+        # Check the host override fallback separately from the controlled fast-path fixture.
+        fast_args = (found[0], found[1], found[2], gi_repo, found[3], head_info[1], None, None)
+        # Patch the Python mapping only. Clearing the process environment can lose
+        # intentionally empty Git config values on Windows.
+        overrides = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.quotepath",
+                     "GIT_CONFIG_VALUE_0": "false"}
+        with patch.object(wt.os, "environ", overrides):
+            self.assertIsNone(wt._fast_status(*fast_args))
+            self.assertEqual(wt.capture_worktree(gi_repo)["status_entries"], wt._git_status_scoped(gi_repo, ""))
+
+        def isolated_fast_status(*args):
+            isolated = {"XDG_CONFIG_HOME": str(self.tmp / "empty-config")}
+            with patch.object(wt.os, "environ", isolated), patch.object(Path, "home", return_value=self.tmp):
+                return wt._fast_status(*args)
+
+        fast_hit = isolated_fast_status(*fast_args)
         self.assertIsNotNone(fast_hit, "expected _fast_status hit on non-matching .gitignore")
         self.assertEqual(wt.capture_worktree(gi_repo)["status_entries"], wt._git_status_scoped(gi_repo, ""))
 
@@ -1156,7 +1173,7 @@ class ProjectHandoffPropertyTests(unittest.TestCase):
         (pk_repo / "mod.py").write_text("v = 3\n", encoding="utf-8")
         (pk_repo / "extra.py").write_text("e = 1\n", encoding="utf-8")
         wt._TREE_CACHE.pop(hsha, None)
-        pk_fast = wt._fast_status(pk_found[0], pk_found[1], pk_found[2], pk_repo, pk_found[3], hsha, None, None)
+        pk_fast = isolated_fast_status(pk_found[0], pk_found[1], pk_found[2], pk_repo, pk_found[3], hsha, None, None)
         self.assertIsNotNone(pk_fast, "expected _fast_status hit on git-gc packed repo")
         self.assertEqual(wt.capture_worktree(pk_repo)["status_entries"], wt._git_status_scoped(pk_repo, ""))
 
